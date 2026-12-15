@@ -1,0 +1,17 @@
+# Python / virtualenv
+.venv/
+__pycache__/
+*.pyc
+
+# Rust build artifacts
+trikey-rs/target/
+
+# Compiled binaries & runtime user files
+TriKey.exe
+trikey_config.json
+trikey_user_dict.json
+
+# Temporary screenshots / OS files
+Pasted image *.png
+Thumbs.db
+.DS_Store
