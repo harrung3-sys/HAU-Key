@@ -8,6 +8,7 @@ trikey-rs/target/
 
 # Compiled binaries & runtime user files
 TriKey.exe
+HAU Key.exe
 trikey_config.json
 trikey_user_dict.json
 

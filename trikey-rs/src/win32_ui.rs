@@ -411,7 +411,7 @@ pub fn init_ui(
         RegisterClassW(&wc_set);
 
         let hwnd_tray = CreateWindowExW(
-            0, cls_tray.as_ptr(), to_wide("TriKey").as_ptr(), WS_OVERLAPPED,
+            0, cls_tray.as_ptr(), to_wide("HAU Key").as_ptr(), WS_OVERLAPPED,
             0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
         );
 
@@ -434,7 +434,7 @@ pub fn init_ui(
         let hwnd_settings = CreateWindowExW(
             0,
             cls_set.as_ptr(),
-            to_wide("TRIKEY  •  HAU").as_ptr(),
+            to_wide("HAU KEY").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -458,7 +458,7 @@ pub fn init_ui(
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        let tip = to_wide("TriKey — EN / VI / 繁體中文");
+        let tip = to_wide("HAU Key — EN / VI / 繁體中文");
         let n = tip.len().min(nid.szTip.len());
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         Shell_NotifyIconW(NIM_ADD, &nid);
@@ -537,7 +537,7 @@ pub fn apply_mode_ui(mode: Mode, show_pill: bool) {
             nid.uID = 1;
             nid.uFlags = NIF_ICON | NIF_TIP;
             nid.hIcon = new_icon;
-            let tip = to_wide(&format!("TriKey — {}", mode.label()));
+            let tip = to_wide(&format!("HAU Key — {}", mode.label()));
             let n = tip.len().min(nid.szTip.len());
             nid.szTip[..n].copy_from_slice(&tip[..n]);
             Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -1020,7 +1020,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         mem,
                         st.font_title,
                         rgb(56, 189, 248),
-                        "TriKey  •  HAU",
+                        "HAU Key",
                         s_rect(22, 16, 340, 44, s),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );

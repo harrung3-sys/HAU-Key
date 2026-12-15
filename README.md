@@ -1,6 +1,6 @@
-# TriKey — Trilingual Windows IME (EN / VI Telex / 繁體中文 Pinyin)
+# HAU Key — Trilingual Windows IME (EN / VI Telex / 繁體中文 Pinyin)
 
-**TriKey** là bộ gõ nhẹ viết bằng **Rust** dành cho Windows, hỗ trợ gõ nhanh 3 ngôn ngữ chỉ với 1 tổ hợp phím tắt:
+**HAU Key** là bộ gõ nhẹ viết bằng **Rust** dành cho Windows, hỗ trợ gõ nhanh 3 ngôn ngữ chỉ với 1 tổ hợp phím tắt:
 
 - **English (`EN`)** — Gõ trực tiếp (`Alt + E`)
 - **Tiếng Việt (`VI`)** — Kiểu gõ **Telex** chuẩn UniKey, hỗ trợ `w → ư`, `ww → w` (`Alt + V`)
@@ -22,11 +22,11 @@
 - `trikey-rs/` — Mã nguồn chính bằng Rust (Win32 + GDI+ High-DPI, Low-level Keyboard Hook)
 - `data/` — Bộ từ điển Pinyin → Phồn Thể (`pinyin_tc.json`, `pinyin_abbr.json`, `pinyin_freq.json`)
 - `trikey/` — Script Python hỗ trợ xây dựng từ điển từ `jieba`, `pypinyin`, `opencc`, `wordfreq`
-- `trikey.ico` — Icon ứng dụng
+- `hau_key.ico` — Icon ứng dụng (HK)
 
 ## Build từ source (Windows)
 ```powershell
 cd trikey-rs
 cargo build --release
-copy target\release\trikey.exe ..\TriKey.exe
+copy target\release\trikey.exe "..\HAU Key.exe"
 ```

@@ -106,7 +106,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 pub fn set_windows_autostart(enabled: bool) {
     let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = to_wide_null("TriKey");
+    let value_name = to_wide_null("HAU Key");
     let mut hkey: HKEY = std::ptr::null_mut();
 
     unsafe {
