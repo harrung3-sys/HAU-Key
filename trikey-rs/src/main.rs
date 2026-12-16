@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod focus_detect;
 mod gdi_plus;
 mod pinyin_tc;
 mod telex;
@@ -217,7 +218,14 @@ fn handle_telex(vk: u16, shift: bool) -> bool {
 }
 
 fn handle_pinyin(vk: u16, shift: bool) -> bool {
-    let composing = with_pinyin(|p| p.is_composing());
+    let fg_changed = focus_detect::take_foreground_changed();
+    let mut composing = with_pinyin(|p| p.is_composing());
+
+    if fg_changed && composing {
+        with_pinyin(|p| p.reset());
+        hide_candidate_ui();
+        composing = false;
+    }
 
     if composing {
         if (b'A' as u16..=b'Z' as u16).contains(&vk) {
@@ -287,7 +295,11 @@ fn handle_pinyin(vk: u16, shift: bool) -> bool {
         return false;
     }
 
-    // Not composing yet
+    // Not composing yet — only intercept when user is actually focused in a text input box
+    if !focus_detect::is_text_input_focused() {
+        return false;
+    }
+
     if (b'A' as u16..=b'Z' as u16).contains(&vk) && !shift {
         let ch = (vk as u8 as char).to_ascii_lowercase();
         with_pinyin(|p| p.add_char(ch));
@@ -393,6 +405,7 @@ fn main() {
     std::thread::spawn(|| {
         let _ = PINYIN_ENG.get_or_init(|| Mutex::new(PinyinTCEngine::new()));
     });
+    focus_detect::start_focus_watcher();
 
     unsafe {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
