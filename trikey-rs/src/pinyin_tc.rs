@@ -170,18 +170,18 @@ impl PinyinTCEngine {
 
     /// Dynamic Programming segmentation over `q` to find the highest-scoring
     /// full-sentence Traditional Chinese conversion (preferring multi-syllable phrases).
-    fn segment_sentence(&self, q: &str) -> Option<(String, usize)> {
+    /// Returns `(converted_text, consumed_bytes, spaced_pinyin)`.
+    fn segment_sentence(&self, q: &str) -> Option<(String, usize, String)> {
         let n = q.len();
         if n == 0 {
             return None;
         }
-        // dp[i] = Some((score, prev_idx, matched_text))
-        // Higher score is better: matching a phrase of length L gives L*L bonus minus 10 per step.
-        let mut dp: Vec<Option<(i32, usize, String)>> = vec![None; n + 1];
-        dp[0] = Some((0, 0, String::new()));
+        // dp[i] = Some((score, prev_idx, matched_text, matched_pinyin_slice))
+        let mut dp: Vec<Option<(i32, usize, String, String)>> = vec![None; n + 1];
+        dp[0] = Some((0, 0, String::new(), String::new()));
 
         for i in 0..n {
-            let Some((cur_score, _, _)) = &dp[i] else {
+            let Some((cur_score, _, _, _)) = &dp[i] else {
                 continue;
             };
             let cur_score = *cur_score;
@@ -191,24 +191,31 @@ impl PinyinTCEngine {
             for j in (i + 1)..=max_end {
                 let sub = &q[i..j];
                 if let Some(list) = self.dict.get(sub) {
-                    // Check top 2 candidates in this syllable/phrase to pick the highest-frequency word
-                    for cand_w in list.iter().take(2) {
+                    let uf_map = self.user_freq.get(sub);
+                    // Check top 5 candidates in this syllable/phrase + any user-learned favorite
+                    for cand_w in list.iter().take(5) {
                         let len = (j - i) as i32;
                         let char_count = cand_w.chars().count() as i32;
                         let wf = self.word_freq.get(cand_w).copied().unwrap_or(15) as i32;
+                        let user_boost = uf_map
+                            .and_then(|m| m.get(cand_w))
+                            .copied()
+                            .unwrap_or(0)
+                            .min(10) as i32
+                            * 6;
                         // Unigram Language Model score:
-                        // - Word corpus frequency (wf: 0..100)
+                        // - Word corpus frequency (wf: 0..100) + personal user boost
                         // - Multi-char phrase cohesion bonus (+28 for 2+ char words)
-                        // - Syllable length bonus (len*3) minus split penalty (-26 per token)
+                        // - Syllable length bonus (len*4) minus split penalty (-48 per token)
                         let phrase_bonus = if char_count >= 2 { 28 + (char_count - 2) * 14 } else { 0 };
-                        let step_score = wf + phrase_bonus + len * 4 - 48;
+                        let step_score = wf + user_boost + phrase_bonus + len * 4 - 48;
                         let cand_score = cur_score + step_score;
                         let replace = match &dp[j] {
                             None => true,
-                            Some((old_score, _, _)) => cand_score > *old_score,
+                            Some((old_score, _, _, _)) => cand_score > *old_score,
                         };
                         if replace {
-                            dp[j] = Some((cand_score, i, cand_w.clone()));
+                            dp[j] = Some((cand_score, i, cand_w.clone(), sub.to_string()));
                         }
                     }
                     matched_any = true;
@@ -220,10 +227,11 @@ impl PinyinTCEngine {
                 let cand_score = cur_score - 50;
                 let replace = match &dp[i + 1] {
                     None => true,
-                    Some((old_score, _, _)) => cand_score > *old_score,
+                    Some((old_score, _, _, _)) => cand_score > *old_score,
                 };
                 if replace {
-                    dp[i + 1] = Some((cand_score, i, q[i..i + 1].to_string()));
+                    let raw = q[i..i + 1].to_string();
+                    dp[i + 1] = Some((cand_score, i, raw.clone(), raw));
                 }
             }
         }
@@ -231,17 +239,33 @@ impl PinyinTCEngine {
         // Reconstruct from the farthest reachable position (normally `n`)
         let end_pos = (1..=n).rev().find(|&k| dp[k].is_some())?;
         let mut parts: Vec<String> = Vec::new();
+        let mut py_parts: Vec<String> = Vec::new();
         let mut cur = end_pos;
         while cur > 0 {
-            if let Some((_, prev, text)) = &dp[cur] {
+            if let Some((_, prev, text, py_slice)) = &dp[cur] {
                 parts.push(text.clone());
+                py_parts.push(py_slice.clone());
                 cur = *prev;
             } else {
                 break;
             }
         }
         parts.reverse();
-        Some((parts.concat(), end_pos))
+        py_parts.reverse();
+        Some((parts.concat(), end_pos, py_parts.join(" ")))
+    }
+
+    /// Formats the current Pinyin buffer with clean syllable spaces (e.g. "wo shi yuenan ren").
+    pub fn display_buffer(&self) -> String {
+        if self.buffer.len() < 4 || self.dict.contains_key(&self.buffer) {
+            return self.buffer.clone();
+        }
+        if let Some((_, consumed, spaced)) = self.segment_sentence(&self.buffer) {
+            if consumed == self.buffer.len() && !spaced.is_empty() {
+                return spaced;
+            }
+        }
+        self.buffer.clone()
     }
 
     fn update_candidates(&mut self) {
@@ -294,9 +318,37 @@ impl PinyinTCEngine {
             }
         }
 
-        // 2. Full-sentence DP segmentation (handles long Pinyin paragraphs/sentences!)
+        // 2. Prefix autocomplete for partial pinyin (e.g. "yuen" -> "越南", "taiw" -> "台灣"),
+        // ranked by corpus frequency so real words appear immediately while still typing!
+        if !self.dict.contains_key(&q) && q.len() >= 2 {
+            let mut idx = self.all_keys.partition_point(|k| k.as_str() < q.as_str());
+            let mut checked = 0;
+            let mut prefix_cands: Vec<(u8, String, String)> = Vec::new();
+            while idx < self.all_keys.len() && checked < 40 {
+                let k = &self.all_keys[idx];
+                if !k.starts_with(q.as_str()) {
+                    break;
+                }
+                if k != &q {
+                    if let Some(list) = self.dict.get(k) {
+                        for w in list.iter().take(3) {
+                            let wf = self.word_freq.get(w).copied().unwrap_or(10);
+                            prefix_cands.push((wf, w.clone(), k.clone()));
+                        }
+                    }
+                }
+                idx += 1;
+                checked += 1;
+            }
+            prefix_cands.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, w, k) in prefix_cands.into_iter().take(8) {
+                push_item(w, q.len(), &k, &mut results, &mut seen);
+            }
+        }
+
+        // 3. Full-sentence DP segmentation (handles long Pinyin paragraphs/sentences!)
         if results.is_empty() || q.len() >= 4 {
-            if let Some((sentence, consumed)) = self.segment_sentence(&q) {
+            if let Some((sentence, consumed, _spaced)) = self.segment_sentence(&q) {
                 if !sentence.is_empty() && seen.insert(sentence.clone()) {
                     let item = CandidateItem {
                         text: sentence,
@@ -305,14 +357,19 @@ impl PinyinTCEngine {
                     };
                     if self.dict.contains_key(&q) || self.abbr_dict.contains_key(&q) {
                         results.push(item);
+                    } else if results.is_empty() {
+                        results.push(item);
                     } else {
-                        results.insert(0, item);
+                        // Put full sentence right at top when >= 6 chars (multi-word sentence),
+                        // otherwise keep top prefix completion at #1 and sentence at #2.
+                        let pos = if q.len() >= 6 { 0 } else { 1.min(results.len()) };
+                        results.insert(pos, item);
                     }
                 }
             }
         }
 
-        // 3. Longest-prefix phrase/syllable alternatives (for word-by-word selection)
+        // 4. Longest-prefix phrase/syllable alternatives (for word-by-word selection)
         for end in (1..q.len()).rev() {
             let prefix = &q[..end];
             if let Some(list) = self.dict.get(prefix) {
@@ -320,27 +377,6 @@ impl PinyinTCEngine {
                     push_item(w.clone(), end, prefix, &mut results, &mut seen);
                 }
                 break;
-            }
-        }
-
-        // 4. Prefix autocomplete for partial pinyin (e.g. "taiw" -> "台灣")
-        if results.len() < 15 && q.len() >= 2 {
-            let mut idx = self.all_keys.partition_point(|k| k.as_str() < q.as_str());
-            let mut checked = 0;
-            while idx < self.all_keys.len() && checked < 12 {
-                let k = &self.all_keys[idx];
-                if !k.starts_with(q.as_str()) {
-                    break;
-                }
-                if k != &q {
-                    if let Some(list) = self.dict.get(k) {
-                        for w in list.iter().take(3) {
-                            push_item(w.clone(), q.len(), k, &mut results, &mut seen);
-                        }
-                    }
-                }
-                idx += 1;
-                checked += 1;
             }
         }
 
@@ -465,5 +501,25 @@ mod tests {
             eng.add_char(ch);
         }
         assert!(eng.page_candidates().contains(&"沒事".to_string()));
+    }
+
+    #[test]
+    fn test_pinyin_tc_spaced_display_and_prefix() {
+        let mut eng = PinyinTCEngine::new();
+        for ch in "woshiyuenanren".chars() {
+            eng.add_char(ch);
+        }
+        let disp = eng.display_buffer();
+        assert!(disp.contains(' '), "Expected spaced pinyin, got '{disp}'");
+
+        eng.reset();
+        for ch in "yuen".chars() {
+            eng.add_char(ch);
+        }
+        assert!(
+            eng.page_candidates().contains(&"越南".to_string()),
+            "Expected '越南' in prefix completions for 'yuen', got {:?}",
+            eng.page_candidates()
+        );
     }
 }

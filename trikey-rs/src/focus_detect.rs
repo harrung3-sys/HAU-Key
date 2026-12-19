@@ -1,12 +1,14 @@
-//! Lightweight Windows text-input detector (GetGUIThreadInfo + background UI Automation).
-//! Keeps `WH_KEYBOARD_LL` hook at O(1) nanosecond latency via `AtomicBool`.
+//! Lightweight Windows text-input & caret-position detector
+//! (GetGUIThreadInfo + background UI Automation + instant click wake).
+//! Keeps `WH_KEYBOARD_LL` hook at O(1) nanosecond latency via atomics.
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
 };
@@ -14,14 +16,41 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 static TEXT_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 
+static UIA_CARET_VALID: AtomicBool = AtomicBool::new(false);
+static UIA_CARET_X: AtomicI32 = AtomicI32::new(0);
+static UIA_CARET_Y: AtomicI32 = AtomicI32::new(0);
+
+static WAKE_LOCK: Mutex<bool> = Mutex::new(false);
+static WAKE_CV: Condvar = Condvar::new();
+
 /// Instant O(1) check safe to call inside `WH_KEYBOARD_LL`.
 #[inline]
 pub fn is_text_input_focused() -> bool {
-    // Fast-path synchronous check: if Win32 reports an active caret right now, trust it immediately.
     if has_win32_caret_now() {
         return true;
     }
     TEXT_INPUT_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Returns the last UIA caret or focused input-box position `(x, y)` in screen coordinates.
+#[inline]
+pub fn get_uia_caret_pos() -> Option<(i32, i32)> {
+    if UIA_CARET_VALID.load(Ordering::Relaxed) {
+        Some((
+            UIA_CARET_X.load(Ordering::Relaxed),
+            UIA_CARET_Y.load(Ordering::Relaxed),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Wakes the background watcher immediately (e.g. after a mouse click into/out of a chat box).
+pub fn trigger_focus_refresh() {
+    if let Ok(mut pending) = WAKE_LOCK.try_lock() {
+        *pending = true;
+        WAKE_CV.notify_one();
+    }
 }
 
 /// Returns true if the foreground window changed since the last check (used to reset stale Pinyin).
@@ -88,34 +117,61 @@ pub fn start_focus_watcher() {
 
         loop {
             let fg = GetForegroundWindow();
-            let active = if fg.is_null() || is_non_text_desktop_or_shell(fg) {
-                false
-            } else if has_win32_caret_now() {
-                true
+            let (active, caret_pos) = if fg.is_null() || is_non_text_desktop_or_shell(fg) {
+                (false, None)
             } else if !uia.is_null() {
                 check_uia_focused_editable(uia)
+            } else if has_win32_caret_now() {
+                (true, None)
             } else {
-                false
+                (false, None)
             };
 
-            TEXT_INPUT_ACTIVE.store(active, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(120));
+            let final_active = active || has_win32_caret_now();
+            TEXT_INPUT_ACTIVE.store(final_active, Ordering::Relaxed);
+            if let Some((cx, cy)) = caret_pos {
+                UIA_CARET_X.store(cx, Ordering::Relaxed);
+                UIA_CARET_Y.store(cy, Ordering::Relaxed);
+                UIA_CARET_VALID.store(true, Ordering::Relaxed);
+            } else if !final_active {
+                UIA_CARET_VALID.store(false, Ordering::Relaxed);
+            }
+
+            if let Ok(guard) = WAKE_LOCK.lock() {
+                let (mut guard, _) = WAKE_CV
+                    .wait_timeout_while(guard, Duration::from_millis(120), |p| !*p)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    *guard = false;
+                    drop(guard);
+                    // Short delay so target app finishes processing the click & moving focus
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(120));
+            }
         }
     });
 }
 
-unsafe fn check_uia_focused_editable(uia: *mut IUIAutomation) -> bool {
+unsafe fn check_uia_focused_editable(uia: *mut IUIAutomation) -> (bool, Option<(i32, i32)>) {
     let vtbl = (*uia).vtbl;
     let mut el: *mut IUIAutomationElement = null_mut();
     let hr = ((*vtbl).get_focused_element)(uia, &mut el);
     if hr < 0 || el.is_null() {
-        return false;
+        return (false, None);
     }
 
-    let result = is_element_editable(el);
+    let editable = is_element_editable(el);
+    let pos = if editable {
+        extract_element_caret_or_rect(el)
+    } else {
+        None
+    };
+
     let el_vtbl = (*el).vtbl;
     ((*el_vtbl).release)(el as *mut c_void);
-    result
+    (editable, pos)
 }
 
 unsafe fn is_element_editable(el: *mut IUIAutomationElement) -> bool {
@@ -155,7 +211,7 @@ unsafe fn is_element_editable(el: *mut IUIAutomationElement) -> bool {
     }
 
     if got_type {
-        // Edit (50004) or ComboBox (50003)
+        // Edit (50004) or editable ComboBox (50003)
         if ctrl_type == UIA_EDIT_CONTROL_TYPE_ID {
             return true;
         }
@@ -164,12 +220,7 @@ unsafe fn is_element_editable(el: *mut IUIAutomationElement) -> bool {
         }
     }
 
-    // Writable ValuePattern on custom text boxes
-    if has_val_pat {
-        return true;
-    }
-
-    // TextEditPattern (10032) — used by modern rich editors / contenteditable / terminal
+    // TextEditPattern (10032) — used by modern rich chat boxes / contenteditable / VS Code / Antigravity
     let mut te_pat: *mut IUnknown = null_mut();
     let has_te_pat = ((*vtbl).get_current_pattern)(
         el,
@@ -186,12 +237,92 @@ unsafe fn is_element_editable(el: *mut IUIAutomationElement) -> bool {
     false
 }
 
+unsafe fn extract_element_caret_or_rect(el: *mut IUIAutomationElement) -> Option<(i32, i32)> {
+    let vtbl = (*el).vtbl;
+
+    // 1. Try TextPattern -> GetSelection() -> GetBoundingRectangles() for exact text cursor
+    let mut txt_pat: *mut IUIAutomationTextPattern = null_mut();
+    if ((*vtbl).get_current_pattern)(
+        el,
+        UIA_TEXT_PATTERN_ID,
+        &mut txt_pat as *mut *mut IUIAutomationTextPattern as *mut *mut c_void,
+    ) >= 0
+        && !txt_pat.is_null()
+    {
+        let tp_vtbl = (*txt_pat).vtbl;
+        let mut arr: *mut IUIAutomationTextRangeArray = null_mut();
+        let hr_sel = ((*tp_vtbl).get_selection)(txt_pat, &mut arr);
+        let mut found_caret: Option<(i32, i32)> = None;
+
+        if hr_sel >= 0 && !arr.is_null() {
+            let arr_vtbl = (*arr).vtbl;
+            let mut len: i32 = 0;
+            if ((*arr_vtbl).get_length)(arr, &mut len) >= 0 && len > 0 {
+                let mut rng: *mut IUIAutomationTextRange = null_mut();
+                if ((*arr_vtbl).get_element)(arr, 0, &mut rng) >= 0 && !rng.is_null() {
+                    let rng_vtbl = (*rng).vtbl;
+                    let mut sa: *mut c_void = null_mut();
+                    if ((*rng_vtbl).get_bounding_rectangles)(rng, &mut sa) >= 0 && !sa.is_null() {
+                        found_caret = read_first_rect_from_safearray(sa);
+                        SafeArrayDestroy(sa);
+                    }
+                    ((*rng_vtbl).release)(rng as *mut c_void);
+                }
+            }
+            ((*arr_vtbl).release)(arr as *mut c_void);
+        }
+        ((*tp_vtbl).release)(txt_pat as *mut c_void);
+
+        if found_caret.is_some() {
+            return found_caret;
+        }
+    }
+
+    // 2. Fallback: exact bounding rectangle of the focused chat/input box
+    let mut rc: RECT = std::mem::zeroed();
+    if ((*vtbl).get_current_bounding_rectangle)(el, &mut rc) >= 0
+        && (rc.right > rc.left && rc.bottom > rc.top)
+    {
+        return Some((rc.left + 8, rc.bottom + 6));
+    }
+
+    None
+}
+
+unsafe fn read_first_rect_from_safearray(sa: *mut c_void) -> Option<(i32, i32)> {
+    let mut lb: i32 = 0;
+    let mut ub: i32 = -1;
+    if SafeArrayGetLBound(sa, 1, &mut lb) < 0 || SafeArrayGetUBound(sa, 1, &mut ub) < 0 {
+        return None;
+    }
+    if ub - lb + 1 < 4 {
+        return None;
+    }
+    let mut data_ptr: *mut f64 = null_mut();
+    if SafeArrayAccessData(sa, &mut data_ptr as *mut *mut f64 as *mut *mut c_void) < 0
+        || data_ptr.is_null()
+    {
+        return None;
+    }
+    let left = *data_ptr.add(0);
+    let top = *data_ptr.add(1);
+    let height = *data_ptr.add(3);
+    SafeArrayUnaccessData(sa);
+
+    if left.is_finite() && top.is_finite() && height.is_finite() && (left != 0.0 || top != 0.0) {
+        Some((left.round() as i32, (top + height.max(18.0)).round() as i32 + 6))
+    } else {
+        None
+    }
+}
+
 // --- Minimal COM & UIAutomation FFI ---
 
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 
 const UIA_VALUE_PATTERN_ID: i32 = 10002;
+const UIA_TEXT_PATTERN_ID: i32 = 10014;
 const UIA_TEXT_EDIT_PATTERN_ID: i32 = 10032;
 const UIA_COMBO_BOX_CONTROL_TYPE_ID: i32 = 50003;
 const UIA_EDIT_CONTROL_TYPE_ID: i32 = 50004;
@@ -232,6 +363,15 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SafeArrayGetLBound(psa: *mut c_void, n_dim: u32, pl_lbound: *mut i32) -> i32;
+    fn SafeArrayGetUBound(psa: *mut c_void, n_dim: u32, pl_ubound: *mut i32) -> i32;
+    fn SafeArrayAccessData(psa: *mut c_void, ppv_data: *mut *mut c_void) -> i32;
+    fn SafeArrayUnaccessData(psa: *mut c_void) -> i32;
+    fn SafeArrayDestroy(psa: *mut c_void) -> i32;
+}
+
 #[repr(C)]
 struct IUnknown {
     vtbl: *const IUnknownVtbl,
@@ -270,38 +410,54 @@ struct IUIAutomationElement {
 
 #[repr(C)]
 struct IUIAutomationElementVtbl {
-    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    _set_focus: *const c_void,                     // 3
-    _get_runtime_id: *const c_void,                // 4
-    _find_first: *const c_void,                    // 5
-    _find_all: *const c_void,                      // 6
-    _find_first_build_cache: *const c_void,        // 7
-    _find_all_build_cache: *const c_void,          // 8
-    _build_updated_cache: *const c_void,           // 9
-    _get_current_property_value: *const c_void,    // 10
-    _get_current_property_value_ex: *const c_void, // 11
-    _get_cached_property_value: *const c_void,     // 12
-    _get_cached_property_value_ex: *const c_void,  // 13
-    _get_current_pattern_as: *const c_void,        // 14
-    _get_cached_pattern_as: *const c_void,         // 15
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32, // 0
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 1
+    release: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 2
+    _set_focus: *const c_void,                                                                     // 3
+    _get_runtime_id: *const c_void,                                                                // 4
+    _find_first: *const c_void,                                                                    // 5
+    _find_all: *const c_void,                                                                      // 6
+    _find_first_build_cache: *const c_void,                                                        // 7
+    _find_all_build_cache: *const c_void,                                                          // 8
+    _build_updated_cache: *const c_void,                                                           // 9
+    _get_current_property_value: *const c_void,                                                    // 10
+    _get_current_property_value_ex: *const c_void,                                                 // 11
+    _get_cached_property_value: *const c_void,                                                     // 12
+    _get_cached_property_value_ex: *const c_void,                                                  // 13
+    _get_current_pattern_as: *const c_void,                                                        // 14
+    _get_cached_pattern_as: *const c_void,                                                         // 15
     get_current_pattern:
-        unsafe extern "system" fn(*mut IUIAutomationElement, i32, *mut *mut c_void) -> i32, // 16
-    _get_cached_pattern: *const c_void,            // 17
-    _get_cached_parent: *const c_void,             // 18
-    _get_cached_children: *const c_void,           // 19
-    _get_current_process_id: *const c_void,        // 20
+        unsafe extern "system" fn(*mut IUIAutomationElement, i32, *mut *mut c_void) -> i32,        // 16
+    _get_cached_pattern: *const c_void,                                                            // 17
+    _get_cached_parent: *const c_void,                                                             // 18
+    _get_cached_children: *const c_void,                                                           // 19
+    _get_current_process_id: *const c_void,                                                        // 20
     get_current_control_type:
-        unsafe extern "system" fn(*mut IUIAutomationElement, *mut i32) -> i32, // 21
-    _get_current_localized_control_type: *const c_void, // 22
-    _get_current_name: *const c_void,              // 23
-    _get_current_accelerator_key: *const c_void,   // 24
-    _get_current_access_key: *const c_void,        // 25
-    _get_current_has_keyboard_focus: *const c_void,// 26
-    _get_current_is_keyboard_focusable: *const c_void, // 27
+        unsafe extern "system" fn(*mut IUIAutomationElement, *mut i32) -> i32,                     // 21
+    _get_current_localized_control_type: *const c_void,                                            // 22
+    _get_current_name: *const c_void,                                                              // 23
+    _get_current_accelerator_key: *const c_void,                                                   // 24
+    _get_current_access_key: *const c_void,                                                        // 25
+    _get_current_has_keyboard_focus: *const c_void,                                                // 26
+    _get_current_is_keyboard_focusable: *const c_void,                                             // 27
     get_current_is_enabled:
-        unsafe extern "system" fn(*mut IUIAutomationElement, *mut i32) -> i32, // 28
+        unsafe extern "system" fn(*mut IUIAutomationElement, *mut i32) -> i32,                     // 28
+    _get_current_automation_id: *const c_void,                                                     // 29
+    _get_current_class_name: *const c_void,                                                        // 30
+    _get_current_help_text: *const c_void,                                                         // 31
+    _get_current_culture: *const c_void,                                                           // 32
+    _get_current_is_control_element: *const c_void,                                                // 33
+    _get_current_is_content_element: *const c_void,                                                // 34
+    _get_current_is_password: *const c_void,                                                       // 35
+    _get_current_native_window_handle: *const c_void,                                              // 36
+    _get_current_item_type: *const c_void,                                                         // 37
+    _get_current_is_offscreen: *const c_void,                                                      // 38
+    _get_current_orientation: *const c_void,                                                       // 39
+    _get_current_framework_id: *const c_void,                                                      // 40
+    _get_current_is_required_for_form: *const c_void,                                              // 41
+    _get_current_item_status: *const c_void,                                                       // 42
+    get_current_bounding_rectangle:
+        unsafe extern "system" fn(*mut IUIAutomationElement, *mut RECT) -> i32,                    // 43
 }
 
 #[repr(C)]
@@ -320,5 +476,57 @@ struct IUIAutomationValuePatternVtbl {
         unsafe extern "system" fn(*mut IUIAutomationValuePattern, *mut i32) -> i32,
 }
 
-#[allow(dead_code)]
-fn _unused(_: LPARAM) {}
+#[repr(C)]
+struct IUIAutomationTextPattern {
+    vtbl: *const IUIAutomationTextPatternVtbl,
+}
+
+#[repr(C)]
+struct IUIAutomationTextPatternVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32, // 0
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 1
+    release: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 2
+    _range_from_point: *const c_void,                                                              // 3
+    _range_from_child: *const c_void,                                                              // 4
+    get_selection:
+        unsafe extern "system" fn(*mut IUIAutomationTextPattern, *mut *mut IUIAutomationTextRangeArray) -> i32, // 5
+}
+
+#[repr(C)]
+struct IUIAutomationTextRangeArray {
+    vtbl: *const IUIAutomationTextRangeArrayVtbl,
+}
+
+#[repr(C)]
+struct IUIAutomationTextRangeArrayVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32, // 0
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 1
+    release: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 2
+    get_length: unsafe extern "system" fn(*mut IUIAutomationTextRangeArray, *mut i32) -> i32,      // 3
+    get_element: unsafe extern "system" fn(
+        *mut IUIAutomationTextRangeArray,
+        i32,
+        *mut *mut IUIAutomationTextRange,
+    ) -> i32,                                                                                      // 4
+}
+
+#[repr(C)]
+struct IUIAutomationTextRange {
+    vtbl: *const IUIAutomationTextRangeVtbl,
+}
+
+#[repr(C)]
+struct IUIAutomationTextRangeVtbl {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32, // 0
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 1
+    release: unsafe extern "system" fn(*mut c_void) -> u32,                                        // 2
+    _clone: *const c_void,                                                                         // 3
+    _compare: *const c_void,                                                                       // 4
+    _compare_endpoints: *const c_void,                                                             // 5
+    _expand_to_enclosing_unit: *const c_void,                                                      // 6
+    _find_attribute: *const c_void,                                                                // 7
+    _find_text: *const c_void,                                                                     // 8
+    _get_attribute_value: *const c_void,                                                           // 9
+    get_bounding_rectangles:
+        unsafe extern "system" fn(*mut IUIAutomationTextRange, *mut *mut c_void) -> i32,            // 10
+}

@@ -19,7 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, SetForegroundWindow,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    MSG, SW_SHOW, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    MSG, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use config::{Hotkey, Mode, TriKeyConfig};
@@ -40,6 +41,7 @@ struct EngineState {
     alt_down: bool,
     win_down: bool,
     hook: HHOOK,
+    mouse_hook: HHOOK,
 }
 
 static PINYIN_ENG: OnceLock<Mutex<PinyinTCEngine>> = OnceLock::new();
@@ -102,7 +104,7 @@ fn emit_candidates() {
             None
         } else {
             Some((
-                p.buffer.clone(),
+                p.display_buffer(),
                 p.page_candidates().to_vec(),
                 p.page,
                 p.total_pages(),
@@ -321,6 +323,36 @@ fn handle_pinyin(vk: u16, shift: bool) -> bool {
     false
 }
 
+unsafe extern "system" fn ll_mouse_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    let mhook = STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| s.mouse_hook)
+            .unwrap_or(std::ptr::null_mut())
+    });
+    if n_code >= 0 {
+        let msg = w_param as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+            let was_composing = with_pinyin(|p| {
+                let c = p.is_composing();
+                if c {
+                    p.reset();
+                }
+                c
+            });
+            if was_composing {
+                hide_candidate_ui();
+            }
+            focus_detect::trigger_focus_refresh();
+        }
+    }
+    CallNextHookEx(mhook, n_code, w_param, l_param)
+}
+
 unsafe extern "system" fn ll_keyboard_proc(
     n_code: i32,
     w_param: WPARAM,
@@ -383,6 +415,7 @@ fn main() {
             alt_down: false,
             win_down: false,
             hook: std::ptr::null_mut(),
+            mouse_hook: std::ptr::null_mut(),
         });
     });
 
@@ -409,9 +442,11 @@ fn main() {
 
     unsafe {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), std::ptr::null_mut(), 0);
+        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), std::ptr::null_mut(), 0);
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.hook = hook;
+                st.mouse_hook = mouse_hook;
             }
         });
 
@@ -423,6 +458,9 @@ fn main() {
 
         if !hook.is_null() {
             UnhookWindowsHookEx(hook);
+        }
+        if !mouse_hook.is_null() {
+            UnhookWindowsHookEx(mouse_hook);
         }
     }
 

@@ -5,9 +5,10 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    FillRect, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+    DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HFONT,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -209,10 +210,15 @@ pub fn get_caret_screen_pos() -> (i32, i32) {
                     y: gui.rcCaret.bottom,
                 };
                 if ClientToScreen(gui.hwndCaret, &mut pt) != 0 && (pt.x != 0 || pt.y != 0) {
-                    return (pt.x, pt.y + 8);
+                    return (pt.x, pt.y + 6);
                 }
             }
         }
+    }
+    if let Some((ux, uy)) = crate::focus_detect::get_uia_caret_pos() {
+        return (ux, uy);
+    }
+    unsafe {
         let mut pt = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut pt) != 0 {
             return (pt.x, pt.y + 24);
@@ -601,13 +607,20 @@ pub fn update_candidate_ui(
 
         unsafe {
             let mut wa: RECT = std::mem::zeroed();
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+            let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                wa = mi.rcWork;
+            } else {
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+            }
             let pad = (8.0 * s).round() as i32;
             let px = x.clamp(wa.left + pad, (wa.right - w - pad).max(wa.left + pad));
             let py = if y + h > wa.bottom - pad {
-                (y - h - (28.0 * s).round() as i32).max(wa.top + pad)
+                (y - h - (32.0 * s).round() as i32).max(wa.top + pad)
             } else {
-                y
+                y.max(wa.top + pad)
             };
 
             SetWindowPos(st.hwnd_cand, HWND_TOPMOST, px, py, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
