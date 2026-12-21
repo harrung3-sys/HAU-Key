@@ -103,6 +103,8 @@ fn set_base(ch: char, new_base: BaseVowel) -> char {
 
 pub struct TelexEngine {
     word: Vec<char>,
+    raw_keys: Vec<char>,
+    bypass_telex: bool,
     standalone_w_idx: Option<usize>,
 }
 
@@ -116,17 +118,25 @@ impl TelexEngine {
     pub fn new() -> Self {
         Self {
             word: Vec::new(),
+            raw_keys: Vec::new(),
+            bypass_telex: false,
             standalone_w_idx: None,
         }
     }
 
     pub fn reset(&mut self) {
         self.word.clear();
+        self.raw_keys.clear();
+        self.bypass_telex = false;
         self.standalone_w_idx = None;
     }
 
     pub fn backspace(&mut self) {
         self.word.pop();
+        self.raw_keys.pop();
+        if self.word.is_empty() {
+            self.bypass_telex = false;
+        }
         if let Some(idx) = self.standalone_w_idx {
             if idx >= self.word.len() {
                 self.standalone_w_idx = None;
@@ -144,18 +154,35 @@ impl TelexEngine {
         }
 
         let old_word: String = self.word.iter().collect();
+        self.raw_keys.push(ch);
+
+        if self.bypass_telex {
+            self.word.push(ch);
+            return None;
+        }
+
         let low = ch.to_ascii_lowercase();
         let mut chars = self.word.clone();
         let mut transformed = false;
+        let mut just_undid = false;
+        let mut just_undid_standalone_w = false;
 
-        // 1. dd -> đ
+        // 1. dd -> đ (only when `d` is at the start of a Vietnamese word, index 0)
         if low == 'd' && !chars.is_empty() {
+            let before_len = chars.len();
             transformed = Self::try_dd(&mut chars, ch);
+            if transformed && chars.len() > before_len {
+                just_undid = true;
+            }
         }
 
         // 2. aa -> â, ee -> ê, oo -> ô
         if !transformed && matches!(low, 'a' | 'e' | 'o') && !chars.is_empty() {
+            let before_len = chars.len();
             transformed = Self::try_circumflex(&mut chars, low, ch);
+            if transformed && chars.len() > before_len {
+                just_undid = true;
+            }
         }
 
         // 3. w -> ă, ơ, ư, ươ (or undo standalone w -> w)
@@ -165,14 +192,18 @@ impl TelexEngine {
                     chars[sw_idx] = raw_ch_for_uhorn(chars[sw_idx], ch);
                     self.standalone_w_idx = None;
                     transformed = true;
+                    just_undid = true;
+                    just_undid_standalone_w = true;
                 }
             }
             if !transformed {
                 let before_len = chars.len();
                 transformed = Self::try_w(&mut chars, ch);
-                if transformed && chars.len() == before_len + 1 {
+                if transformed && chars.len() > before_len {
                     if let Some((BaseVowel::Uhorn, _, _)) = lookup_vowel(*chars.last().unwrap()) {
                         self.standalone_w_idx = Some(chars.len() - 1);
+                    } else {
+                        just_undid = true;
                     }
                 }
             }
@@ -180,6 +211,7 @@ impl TelexEngine {
 
         // 4. Tone marks (s, f, r, x, j, z)
         if !transformed && matches!(low, 's' | 'f' | 'r' | 'x' | 'j' | 'z') && !chars.is_empty() {
+            let before_len = chars.len();
             let tone = match low {
                 's' => 1,
                 'f' => 2,
@@ -189,11 +221,29 @@ impl TelexEngine {
                 _ => 0,
             };
             transformed = Self::try_tone(&mut chars, tone, ch);
+            if transformed && chars.len() > before_len {
+                just_undid = true;
+            }
         }
 
         if !transformed {
             chars.push(ch);
             Self::rebalance_tone(&mut chars);
+        }
+
+        if just_undid {
+            // Keep the undone form immediately (e.g. ww->w, aaa->aa, ass->as, ddd->dd).
+            // For standalone `ww->w`, also normalize raw_keys so `wwin` -> `win`;
+            // for other undos (`err`, `coff`), keep full `raw_keys` in case user continues typing an English word (`error`, `coffee`).
+            if just_undid_standalone_w {
+                self.raw_keys = chars.clone();
+            }
+        } else if !is_valid_vietnamese_prefix(&chars) {
+            // Validate Vietnamese syllable phonotactics:
+            // If invalid (e.g. English word like "software", "error", "windows", "mouse", "delete"),
+            // automatically restore raw ASCII keys and bypass Telex for the rest of this word!
+            self.bypass_telex = true;
+            chars = self.raw_keys.clone();
         }
 
         let new_word: String = chars.iter().collect();
@@ -217,17 +267,20 @@ impl TelexEngine {
     }
 
     fn try_dd(chars: &mut Vec<char>, raw_ch: char) -> bool {
-        for i in (0..chars.len()).rev() {
-            let c = chars[i];
-            if c == 'd' || c == 'D' {
-                chars[i] = if c.is_uppercase() { 'Đ' } else { 'đ' };
+        if chars.is_empty() {
+            return false;
+        }
+        let c = chars[0];
+        if c == 'd' || c == 'D' {
+            // Only convert d->đ if no non-Vietnamese coda/consonant cluster already exists
+            if chars.len() == 1 || is_valid_vietnamese_prefix(chars) {
+                chars[0] = if c.is_uppercase() { 'Đ' } else { 'đ' };
                 return true;
             }
-            if c == 'đ' || c == 'Đ' {
-                chars[i] = if c.is_uppercase() { 'D' } else { 'd' };
-                chars.push(raw_ch);
-                return true;
-            }
+        } else if c == 'đ' || c == 'Đ' {
+            chars[0] = if c.is_uppercase() { 'D' } else { 'd' };
+            chars.push(raw_ch);
+            return true;
         }
         false
     }
@@ -432,6 +485,144 @@ fn raw_ch_for_uhorn(uhorn: char, raw_ch: char) -> char {
     }
 }
 
+/// Checks if `chars` can be a valid Vietnamese syllable or a valid mid-typing prefix of one.
+fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
+    if chars.is_empty() {
+        return true;
+    }
+
+    let lower: Vec<char> = chars
+        .iter()
+        .map(|&c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+
+    // Find first vowel index
+    let first_v = lower.iter().position(|&c| lookup_vowel(c).is_some());
+    let Some(mut v_start) = first_v else {
+        // Consonant-only prefix (must be a valid Vietnamese onset prefix)
+        let onset: String = lower.iter().collect();
+        return matches!(
+            onset.as_str(),
+            "b" | "c" | "ch" | "d" | "đ" | "g" | "gh" | "gi" | "h" | "k" | "kh"
+                | "l" | "m" | "n" | "ng" | "ngh" | "nh" | "p" | "ph" | "q" | "qu"
+                | "r" | "s" | "t" | "th" | "tr" | "v" | "x"
+        );
+    };
+
+    // Check onset before first vowel
+    let onset_raw: String = lower[..v_start].iter().collect();
+    let valid_onset = matches!(
+        onset_raw.as_str(),
+        "" | "b" | "c" | "ch" | "d" | "đ" | "g" | "gh" | "h" | "k" | "kh"
+            | "l" | "m" | "n" | "ng" | "ngh" | "nh" | "p" | "ph" | "q"
+            | "r" | "s" | "t" | "th" | "tr" | "v" | "x"
+    );
+    if !valid_onset {
+        return false;
+    }
+
+    // Handle `qu` + vowel and `gi` + vowel glides
+    if onset_raw == "q" {
+        if let Some((BaseVowel::U, 0, _)) = lookup_vowel(lower[v_start]) {
+            if v_start + 1 < lower.len() && lookup_vowel(lower[v_start + 1]).is_some() {
+                v_start += 1;
+            }
+        } else {
+            return false;
+        }
+    } else if onset_raw == "g" {
+        if let Some((BaseVowel::I, 0, _)) = lookup_vowel(lower[v_start]) {
+            if v_start + 1 < lower.len() && lookup_vowel(lower[v_start + 1]).is_some() {
+                v_start += 1;
+            }
+        }
+    }
+
+    // Scan contiguous vowel nucleus
+    let mut v_end = v_start;
+    while v_end < lower.len() && lookup_vowel(lower[v_end]).is_some() {
+        v_end += 1;
+    }
+    let vowel_len = v_end - v_start;
+    if vowel_len == 0 || vowel_len > 3 {
+        return false;
+    }
+
+    // Collect base vowels + check tones in nucleus
+    let mut bases: Vec<BaseVowel> = Vec::with_capacity(vowel_len);
+    let mut tone_found = 0usize;
+    for &vc in &lower[v_start..v_end] {
+        if let Some((b, t, _)) = lookup_vowel(vc) {
+            bases.push(b);
+            if t != 0 {
+                tone_found = t;
+            }
+        }
+    }
+
+    // Validate vowel nucleus combinations
+    let valid_nucleus = match bases.as_slice() {
+        [_] => true,
+        [b1, b2] => is_valid_2_vowel(*b1, *b2),
+        [b1, b2, b3] => is_valid_3_vowel(*b1, *b2, *b3),
+        _ => false,
+    };
+    if !valid_nucleus {
+        return false;
+    }
+
+    // Everything after `v_end` must be a valid Vietnamese coda (no vowels allowed after coda!)
+    if v_end < lower.len() {
+        let coda: String = lower[v_end..].iter().collect();
+        let valid_coda = matches!(
+            coda.as_str(),
+            "c" | "ch" | "m" | "n" | "ng" | "nh" | "p" | "t"
+        );
+        if !valid_coda {
+            return false;
+        }
+        // Entering-tone codas (c, ch, p, t) can ONLY carry sắc (1) or nặng (5) (or 0 mid-typing)
+        if matches!(coda.as_str(), "c" | "ch" | "p" | "t")
+            && matches!(tone_found, 2 | 3 | 4)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_valid_2_vowel(b1: BaseVowel, b2: BaseVowel) -> bool {
+    use BaseVowel::*;
+    matches!(
+        (b1, b2),
+        (A, I) | (A, O) | (A, U) | (A, Y)
+            | (Acirc, U) | (Acirc, Y)
+            | (E, O)
+            | (Ecirc, U)
+            | (I, A) | (I, E) | (I, Ecirc) | (I, U)
+            | (O, A) | (O, Abreve) | (O, E) | (O, I) | (O, O)
+            | (Ocirc, I)
+            | (Ohorn, I)
+            | (U, A) | (U, Abreve) | (U, Acirc) | (U, Ecirc) | (U, I) | (U, O) | (U, Ocirc) | (U, Y)
+            | (Uhorn, A) | (Uhorn, I) | (Uhorn, O) | (Uhorn, Ohorn) | (Uhorn, U)
+            | (Y, E) | (Y, Ecirc)
+    )
+}
+
+fn is_valid_3_vowel(b1: BaseVowel, b2: BaseVowel, b3: BaseVowel) -> bool {
+    use BaseVowel::*;
+    matches!(
+        (b1, b2, b3),
+        (I, E, U) | (I, Ecirc, U)
+            | (O, A, I) | (O, A, O) | (O, A, Y) | (O, E, O)
+            | (U, Acirc, Y) | (U, O, I) | (U, Ocirc, I)
+            | (Uhorn, O, I) | (Uhorn, Ohorn, I) | (Uhorn, Ohorn, U)
+            | (U, Y, A) | (U, Y, E) | (U, Y, Ecirc) | (U, Y, U)
+            | (Y, E, U) | (Y, Ecirc, U)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,5 +670,23 @@ mod tests {
         assert_eq!(type_word("ww"), "w");
         assert_eq!(type_word("wwin"), "win");
         assert_eq!(type_word("wweb"), "web");
+    }
+
+    #[test]
+    fn test_telex_english_words_mixed() {
+        for en in [
+            "software", "windows", "word", "error", "delete", "power", "browser", "chrome",
+            "focus", "google", "facebook", "coffee", "server", "user", "folder", "render",
+            "update", "youtube", "video", "mouse", "house", "about", "awesome", "android",
+            "download", "system", "issue", "text", "next", "fix", "soft", "cloud",
+        ] {
+            assert_eq!(type_word(en), en, "English word '{en}' was corrupted!");
+        }
+        // Real Vietnamese words still work 100%
+        assert_eq!(type_word("truwowfng"), "trường");
+        assert_eq!(type_word("khuyur"), "khuỷu");
+        assert_eq!(type_word("nguyeexn"), "nguyễn");
+        assert_eq!(type_word("quyfnh"), "quỳnh");
+        assert_eq!(type_word("xooong"), "xoong");
     }
 }
