@@ -186,6 +186,14 @@ fn handle_key(vk: u16, is_up: bool) -> bool {
 }
 
 fn handle_telex(vk: u16, shift: bool) -> bool {
+    if focus_detect::take_foreground_changed() {
+        STATE.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.telex.reset();
+            }
+        });
+    }
+
     if vk == VK_BACK {
         STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
@@ -337,6 +345,11 @@ unsafe extern "system" fn ll_mouse_proc(
     if n_code >= 0 {
         let msg = w_param as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
+            STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.telex.reset();
+                }
+            });
             let was_composing = with_pinyin(|p| {
                 let c = p.is_composing();
                 if c {

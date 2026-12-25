@@ -523,7 +523,7 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
 
     // Handle `qu` + vowel and `gi` + vowel glides
     if onset_raw == "q" {
-        if let Some((BaseVowel::U, 0, _)) = lookup_vowel(lower[v_start]) {
+        if let Some((BaseVowel::U, _, _)) = lookup_vowel(lower[v_start]) {
             if v_start + 1 < lower.len() && lookup_vowel(lower[v_start + 1]).is_some() {
                 v_start += 1;
             }
@@ -531,7 +531,7 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
             return false;
         }
     } else if onset_raw == "g" {
-        if let Some((BaseVowel::I, 0, _)) = lookup_vowel(lower[v_start]) {
+        if let Some((BaseVowel::I, _, _)) = lookup_vowel(lower[v_start]) {
             if v_start + 1 < lower.len() && lookup_vowel(lower[v_start + 1]).is_some() {
                 v_start += 1;
             }

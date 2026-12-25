@@ -189,11 +189,69 @@ pub fn send_unicode_text(text: &str) {
 }
 
 pub fn replace_text(backspaces: usize, new_text: &str) {
-    if backspaces > 0 {
-        send_backspaces(backspaces);
+    let units: Vec<u16> = new_text.encode_utf16().collect();
+    if backspaces == 0 && units.is_empty() {
+        return;
     }
-    if !new_text.is_empty() {
-        send_unicode_text(new_text);
+    let mut inputs = Vec::with_capacity((backspaces + units.len()) * 2);
+    for _ in 0..backspaces {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_BACK,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: INJECTED_TAG,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_BACK,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECTED_TAG,
+                },
+            },
+        });
+    }
+    for unit in units {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: INJECTED_TAG,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECTED_TAG,
+                },
+            },
+        });
+    }
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
     }
 }
 
@@ -417,7 +475,7 @@ pub fn init_ui(
         RegisterClassW(&wc_set);
 
         let hwnd_tray = CreateWindowExW(
-            0, cls_tray.as_ptr(), to_wide("HAU Key").as_ptr(), WS_OVERLAPPED,
+            0, cls_tray.as_ptr(), to_wide("Harry Key").as_ptr(), WS_OVERLAPPED,
             0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null(),
         );
 
@@ -440,7 +498,7 @@ pub fn init_ui(
         let hwnd_settings = CreateWindowExW(
             0,
             cls_set.as_ptr(),
-            to_wide("HAU KEY").as_ptr(),
+            to_wide("HARRY KEY").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -464,7 +522,7 @@ pub fn init_ui(
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        let tip = to_wide("HAU Key — EN / VI / 繁體中文");
+        let tip = to_wide("Harry Key — EN / VI / 繁體中文");
         let n = tip.len().min(nid.szTip.len());
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         Shell_NotifyIconW(NIM_ADD, &nid);
@@ -543,7 +601,7 @@ pub fn apply_mode_ui(mode: Mode, show_pill: bool) {
             nid.uID = 1;
             nid.uFlags = NIF_ICON | NIF_TIP;
             nid.hIcon = new_icon;
-            let tip = to_wide(&format!("HAU Key — {}", mode.label()));
+            let tip = to_wide(&format!("Harry Key — {}", mode.label()));
             let n = tip.len().min(nid.szTip.len());
             nid.szTip[..n].copy_from_slice(&tip[..n]);
             Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -1033,7 +1091,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         mem,
                         st.font_title,
                         rgb(56, 189, 248),
-                        "HAU Key",
+                        "Harry Key",
                         s_rect(22, 16, 340, 44, s),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
