@@ -354,6 +354,21 @@ impl TelexEngine {
             }
         }
 
+        // uu -> ưu (turn the FIRST `u` into `ư`, e.g. luuw -> lưu, huuwx -> hữu)
+        if chars.len() >= 2 {
+            for i in 0..(chars.len() - 1) {
+                if let (Some((b1, _, _)), Some((b2, _, _))) =
+                    (lookup_vowel(chars[i]), lookup_vowel(chars[i + 1]))
+                {
+                    if b1 == BaseVowel::U && b2 == BaseVowel::U {
+                        chars[i] = set_base(chars[i], BaseVowel::Uhorn);
+                        Self::rebalance_tone(chars);
+                        return true;
+                    }
+                }
+            }
+        }
+
         // a/o/u -> ă/ơ/ư
         for i in (0..chars.len()).rev() {
             if let Some((base, _, _)) = lookup_vowel(chars[i]) {
@@ -589,7 +604,7 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
     // Validate vowel nucleus combinations
     let valid_nucleus = match bases.as_slice() {
         [_] => true,
-        [BaseVowel::U, BaseVowel::E] => tone_found == 0,
+        [BaseVowel::U, BaseVowel::E] | [BaseVowel::U, BaseVowel::U] => tone_found == 0,
         [b1, b2] => is_valid_2_vowel(*b1, *b2),
         [b1, b2, b3] => is_valid_3_vowel(*b1, *b2, *b3),
         _ => false,
@@ -782,6 +797,12 @@ mod tests {
             ("khuee", "khuê"),
             ("ngueechj", "nguệch"),
             ("khuayas", "khuấy"),
+            ("luuw", "lưu"),
+            ("huuwx", "hữu"),
+            ("cuuwr", "cửu"),
+            ("muuw", "mưu"),
+            ("suuw", "sưu"),
+            ("tuuwj", "tựu"),
         ];
         for (keys, expected) in vn_cases {
             if keys == "chuwaw" {
