@@ -19,17 +19,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, SetForegroundWindow,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    MSG, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    MSG, MSLLHOOKSTRUCT, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use config::{Hotkey, Mode, TriKeyConfig};
+use config::{Mode, TriKeyConfig};
 use pinyin_tc::PinyinTCEngine;
 use telex::TelexEngine;
 use win32_ui::{
-    apply_mode_ui, cleanup_ui, get_caret_screen_pos, hide_candidate_ui, init_ui,
-    is_caps_lock_on, modifiers_state, replace_text, send_unicode_text, show_settings_window,
-    to_wide, update_candidate_ui, INJECTED_TAG,
+    apply_mode_ui, cleanup_ui, get_caret_screen_pos, hide_candidate_ui, init_ui, is_caps_lock_on,
+    is_point_in_candidate_window, replace_text, send_unicode_text, set_cand_select_callback,
+    show_settings_window, to_wide, update_candidate_ui, INJECTED_TAG,
 };
 
 struct EngineState {
@@ -345,22 +345,32 @@ unsafe extern "system" fn ll_mouse_proc(
     if n_code >= 0 {
         let msg = w_param as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN {
-            STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.telex.reset();
+            // If clicking directly on the Chinese candidate box, do NOT reset Pinyin
+            // so `cand_wnd_proc` can select the clicked candidate cleanly!
+            let in_cand = if l_param != 0 {
+                let ms = &*(l_param as *const MSLLHOOKSTRUCT);
+                is_point_in_candidate_window(ms.pt.x, ms.pt.y)
+            } else {
+                false
+            };
+            if !in_cand {
+                STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.telex.reset();
+                    }
+                });
+                let was_composing = with_pinyin(|p| {
+                    let c = p.is_composing();
+                    if c {
+                        p.reset();
+                    }
+                    c
+                });
+                if was_composing {
+                    hide_candidate_ui();
                 }
-            });
-            let was_composing = with_pinyin(|p| {
-                let c = p.is_composing();
-                if c {
-                    p.reset();
-                }
-                c
-            });
-            if was_composing {
-                hide_candidate_ui();
+                focus_detect::trigger_focus_refresh();
             }
-            focus_detect::trigger_focus_refresh();
         }
     }
     CallNextHookEx(mhook, n_code, w_param, l_param)
@@ -445,6 +455,13 @@ fn main() {
         }),
     );
     apply_mode_ui(initial_mode, true);
+    set_cand_select_callback(Box::new(|idx| {
+        let chosen = with_pinyin(|p| p.select(idx));
+        if let Some(text) = chosen {
+            send_unicode_text(&text);
+            emit_candidates();
+        }
+    }));
     show_settings_window();
 
     // Load the 40,000+ Traditional Chinese dictionary in background so startup is instant (<15ms)!

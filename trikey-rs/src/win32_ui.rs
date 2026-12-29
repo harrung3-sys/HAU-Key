@@ -23,15 +23,15 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TrackPopupMenu, CW_USEDEFAULT, GUITHREADINFO, HICON, HWND_TOPMOST, ICONINFO, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW, WS_CAPTION,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
-    WS_SYSMENU,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, CW_USEDEFAULT, GUITHREADINFO,
+    HICON, HWND_TOPMOST, ICONINFO, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
+    WM_SETICON, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::config::{set_windows_autostart, Hotkey, Mode, TriKeyConfig};
@@ -397,6 +397,7 @@ struct UiState {
     pill_text: String,
     cand_pinyin: String,
     cand_items: Vec<String>,
+    cand_item_bounds: Vec<(i32, i32)>,
     cand_page: usize,
     cand_total_pages: usize,
 }
@@ -405,6 +406,28 @@ thread_local! {
     static UI: RefCell<Option<UiState>> = const { RefCell::new(None) };
     static MODE_CB: RefCell<Option<Box<dyn FnMut(Mode)>>> = const { RefCell::new(None) };
     static HOTKEY_CB: RefCell<Option<Box<dyn FnMut(Hotkey)>>> = const { RefCell::new(None) };
+    static CAND_SELECT_CB: RefCell<Option<Box<dyn FnMut(usize)>>> = const { RefCell::new(None) };
+}
+
+pub fn set_cand_select_callback(cb: Box<dyn FnMut(usize)>) {
+    CAND_SELECT_CB.with(|c| *c.borrow_mut() = Some(cb));
+}
+
+pub fn is_point_in_candidate_window(x: i32, y: i32) -> bool {
+    UI.with(|cell| {
+        if let Some(st) = cell.borrow().as_ref() {
+            unsafe {
+                if IsWindowVisible(st.hwnd_cand) == 0 {
+                    return false;
+                }
+                let mut rc: RECT = std::mem::zeroed();
+                if GetWindowRect(st.hwnd_cand, &mut rc) != 0 {
+                    return x >= rc.left && x <= rc.right && y >= rc.top && y <= rc.bottom;
+                }
+            }
+        }
+        false
+    })
 }
 
 fn make_font(px: i32, weight: i32, name: &str, scale: f32) -> HFONT {
@@ -550,6 +573,7 @@ pub fn init_ui(
                 pill_text: String::new(),
                 cand_pinyin: String::new(),
                 cand_items: Vec::new(),
+                cand_item_bounds: Vec::new(),
                 cand_page: 0,
                 cand_total_pages: 0,
             });
@@ -659,9 +683,39 @@ pub fn update_candidate_ui(
         st.cand_total_pages = total_pages;
 
         let s = st.scale;
-        let est_chars: usize = items.iter().map(|w| w.chars().count() * 2 + 5).sum();
-        let w = ((est_chars as f32 * 11.5 + 48.0).clamp(240.0, 780.0) * s).round() as i32;
-        let h = (76.0 * s).round() as i32;
+        let pad_x = (12.0 * s).round() as i32;
+        let inner_pad = (8.0 * s).round() as i32;
+        let gap = (4.0 * s).round() as i32;
+        let item_gap = (6.0 * s).round() as i32;
+        let h = (78.0 * s).round() as i32;
+
+        // Measure exact pixel widths so candidates are NEVER truncated!
+        let mut bounds: Vec<(i32, i32)> = Vec::with_capacity(items.len());
+        let measured_w = unsafe {
+            let hdc = GetDC(st.hwnd_cand);
+            let mut cur_x = pad_x;
+            for (i, word) in items.iter().enumerate() {
+                let num_txt = format!("{}.", i + 1);
+                let num_w = measure_text_width(hdc, st.font_small, &num_txt);
+                let word_font = if i == 0 { st.font_cjk_bold } else { st.font_cjk };
+                let word_w = measure_text_width(hdc, word_font, word);
+                let item_w = inner_pad + num_w + gap + word_w + inner_pad;
+                bounds.push((cur_x, cur_x + item_w));
+                cur_x += item_w + item_gap;
+            }
+            let row_w = if items.is_empty() {
+                (220.0 * s).round() as i32
+            } else {
+                cur_x - item_gap + pad_x
+            };
+            let header_w = measure_text_width(hdc, st.font_mono, &format!("{}|", pinyin))
+                + pad_x * 2
+                + (76.0 * s).round() as i32;
+            ReleaseDC(st.hwnd_cand, hdc);
+            row_w.max(header_w)
+        };
+        st.cand_item_bounds = bounds;
+        let w = measured_w.clamp((220.0 * s).round() as i32, (980.0 * s).round() as i32);
 
         unsafe {
             let mut wa: RECT = std::mem::zeroed();
@@ -858,6 +912,46 @@ unsafe extern "system" fn cand_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_MOUSEMOVE {
+        let mx = (lparam & 0xFFFF) as i16 as i32;
+        let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        let over_item = UI.with(|cell| {
+            if let Some(st) = cell.borrow().as_ref() {
+                let header_h = (30.0 * st.scale).round() as i32;
+                if my >= header_h {
+                    return st.cand_item_bounds.iter().any(|&(l, r)| mx >= l && mx <= r);
+                }
+            }
+            false
+        });
+        SetCursor(LoadCursorW(std::ptr::null_mut(), if over_item { IDC_HAND } else { IDC_ARROW }));
+        return 0;
+    }
+    if msg == WM_LBUTTONDOWN {
+        let mx = (lparam & 0xFFFF) as i16 as i32;
+        let my = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+        let clicked_idx = UI.with(|cell| {
+            if let Some(st) = cell.borrow().as_ref() {
+                let header_h = (30.0 * st.scale).round() as i32;
+                if my >= header_h {
+                    for (i, &(l, r)) in st.cand_item_bounds.iter().enumerate() {
+                        if mx >= l && mx <= r {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+            None
+        });
+        if let Some(idx) = clicked_idx {
+            CAND_SELECT_CB.with(|cell| {
+                if let Some(cb) = cell.borrow_mut().as_mut() {
+                    cb(idx);
+                }
+            });
+        }
+        return 0;
+    }
     if msg == WM_PAINT {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);

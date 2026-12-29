@@ -190,6 +190,11 @@ impl PinyinTCEngine {
 
             for j in (i + 1)..=max_end {
                 let sub = &q[i..j];
+                // Only "a", "e", "o" are valid single-letter Pinyin syllables;
+                // never split "shang" into "shan" + "g" ("山嗯")!
+                if sub.len() == 1 && !matches!(sub, "a" | "e" | "o") {
+                    continue;
+                }
                 if let Some(list) = self.dict.get(sub) {
                     let uf_map = self.user_freq.get(sub);
                     // Check top 5 candidates in this syllable/phrase + any user-learned favorite
@@ -204,11 +209,10 @@ impl PinyinTCEngine {
                             .min(10) as i32
                             * 6;
                         // Unigram Language Model score:
-                        // - Word corpus frequency (wf: 0..100) + personal user boost
-                        // - Multi-char phrase cohesion bonus (+28 for 2+ char words)
-                        // - Syllable length bonus (len*4) minus split penalty (-48 per token)
-                        let phrase_bonus = if char_count >= 2 { 28 + (char_count - 2) * 14 } else { 0 };
-                        let step_score = wf + user_boost + phrase_bonus + len * 4 - 48;
+                        // - Split penalty (-62) prevents splitting 1 syllable ("xia") into 2 ("xi"+"a")
+                        // - Moderate phrase_bonus (+16 for 2-char) lets common pairs ("我是") beat rare words ("臥室")
+                        let phrase_bonus = if char_count >= 2 { 16 + (char_count - 2) * 14 } else { 0 };
+                        let step_score = wf + user_boost + phrase_bonus + len * 4 - 62;
                         let cand_score = cur_score + step_score;
                         let replace = match &dp[j] {
                             None => true,
@@ -349,19 +353,38 @@ impl PinyinTCEngine {
         // 3. Full-sentence DP segmentation (handles long Pinyin paragraphs/sentences!)
         if results.is_empty() || q.len() >= 4 {
             if let Some((sentence, consumed, _spaced)) = self.segment_sentence(&q) {
-                if !sentence.is_empty() && seen.insert(sentence.clone()) {
+                // Never show ugly half-Latin garbage like "我sh" or "你h" in suggestions!
+                let has_ascii_junk = sentence.chars().any(|c| c.is_ascii_alphabetic());
+                if !sentence.is_empty() && !has_ascii_junk && seen.insert(sentence.clone()) {
                     let item = CandidateItem {
                         text: sentence,
                         consumed_bytes: consumed,
                         source_py: q[..consumed].to_string(),
                     };
-                    if self.dict.contains_key(&q) || self.abbr_dict.contains_key(&q) {
+                    let top_exact_word = self.dict.get(&q).and_then(|v| v.first());
+                    let top_exact_freq = top_exact_word
+                        .and_then(|w| self.word_freq.get(w))
+                        .copied()
+                        .unwrap_or(0);
+                    let top_exact_chars = top_exact_word
+                        .map(|w| w.chars().count())
+                        .unwrap_or(usize::MAX);
+                    if self.abbr_dict.contains_key(&q) {
                         results.push(item);
+                    } else if self.dict.contains_key(&q) {
+                        // If exact dict match is rare (e.g. "woshi" -> "臥室" freq 28),
+                        // promote a natural same-length segmented phrase ("我是") to #1!
+                        if top_exact_freq < 30
+                            && item.text.chars().count() <= top_exact_chars
+                            && !self.user_freq.contains_key(&q)
+                        {
+                            results.insert(0, item);
+                        } else {
+                            results.push(item);
+                        }
                     } else if results.is_empty() {
                         results.push(item);
                     } else {
-                        // Put full sentence right at top when >= 6 chars (multi-word sentence),
-                        // otherwise keep top prefix completion at #1 and sentence at #2.
                         let pos = if q.len() >= 6 { 0 } else { 1.min(results.len()) };
                         results.insert(pos, item);
                     }
@@ -521,5 +544,24 @@ mod tests {
             "Expected '越南' in prefix completions for 'yuen', got {:?}",
             eng.page_candidates()
         );
+
+        // "woshi" should rank "我是" #1 (not rare "臥室")
+        eng.reset();
+        for ch in "woshi".chars() {
+            eng.add_char(ch);
+        }
+        assert_eq!(eng.page_candidates()[0], "我是");
+
+        // Half-typed "wosh" must NOT show ugly mixed Latin garbage like "我sh"
+        eng.reset();
+        for ch in "wosh".chars() {
+            eng.add_char(ch);
+        }
+        for c in eng.page_candidates() {
+            assert!(
+                !c.chars().any(|ch| ch.is_ascii_alphabetic()),
+                "Candidate '{c}' should not contain raw ASCII letters!"
+            );
+        }
     }
 }

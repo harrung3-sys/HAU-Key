@@ -615,6 +615,11 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
 
     // Everything after `v_end` must be a valid Vietnamese coda (no vowels allowed after coda!)
     if v_end < lower.len() {
+        // Open diphthongs/triphthongs (ending in glide i/y/o/u or ia/ưa) NEVER take a final consonant!
+        // This cleanly protects English words like "win", "wait", "want", "main", "email", "coin", "point".
+        if is_open_only_nucleus(&bases) {
+            return false;
+        }
         let coda: String = lower[v_end..].iter().collect();
         let valid_coda = matches!(
             coda.as_str(),
@@ -632,6 +637,25 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
     }
 
     true
+}
+
+fn is_open_only_nucleus(bases: &[BaseVowel]) -> bool {
+    use BaseVowel::*;
+    match bases {
+        [b1, b2] => matches!(
+            (b1, b2),
+            (A, I) | (A, O) | (A, U) | (A, Y)
+                | (Acirc, U) | (Acirc, Y)
+                | (E, O) | (E, U) | (Ecirc, U)
+                | (I, A) | (I, U)
+                | (O, I) | (Ocirc, I) | (Ohorn, I)
+                | (U, I) | (Uhorn, A) | (Uhorn, I) | (Uhorn, U)
+        ),
+        // All 3-vowel clusters EXCEPT `uyê` (thuyền, quyết, nguyễn) and `uye` (before `ê`) are open-only!
+        [U, Y, E] | [U, Y, Ecirc] => false,
+        [_, _, _] => true,
+        _ => false,
+    }
 }
 
 fn is_valid_2_vowel(b1: BaseVowel, b2: BaseVowel) -> bool {
@@ -721,6 +745,7 @@ mod tests {
             "focus", "google", "facebook", "coffee", "server", "user", "folder", "render",
             "update", "youtube", "video", "mouse", "house", "about", "awesome", "android",
             "download", "system", "issue", "text", "next", "fix", "soft", "cloud",
+            "win", "wait", "want", "main", "email", "coin", "point", "brain", "train",
         ] {
             assert_eq!(type_word(en), en, "English word '{en}' was corrupted!");
         }
