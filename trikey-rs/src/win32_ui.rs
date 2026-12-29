@@ -118,7 +118,7 @@ pub fn send_backspaces(count: usize) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_BACK,
-                    wScan: 0,
+                    wScan: 0x0E,
                     dwFlags: 0,
                     time: 0,
                     dwExtraInfo: INJECTED_TAG,
@@ -130,7 +130,7 @@ pub fn send_backspaces(count: usize) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_BACK,
-                    wScan: 0,
+                    wScan: 0x0E,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
                     dwExtraInfo: INJECTED_TAG,
@@ -200,7 +200,7 @@ pub fn replace_text(backspaces: usize, new_text: &str) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_BACK,
-                    wScan: 0,
+                    wScan: 0x0E,
                     dwFlags: 0,
                     time: 0,
                     dwExtraInfo: INJECTED_TAG,
@@ -212,7 +212,7 @@ pub fn replace_text(backspaces: usize, new_text: &str) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VK_BACK,
-                    wScan: 0,
+                    wScan: 0x0E,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
                     dwExtraInfo: INJECTED_TAG,

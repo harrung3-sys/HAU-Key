@@ -133,8 +133,14 @@ impl TelexEngine {
 
     pub fn backspace(&mut self) {
         self.word.pop();
-        self.raw_keys.pop();
         if self.word.is_empty() {
+            self.raw_keys.clear();
+            self.bypass_telex = false;
+            self.standalone_w_idx = None;
+            return;
+        }
+        self.raw_keys.pop();
+        if self.bypass_telex && is_valid_vietnamese_prefix(&self.word) {
             self.bypass_telex = false;
         }
         if let Some(idx) = self.standalone_w_idx {
@@ -178,10 +184,24 @@ impl TelexEngine {
 
         // 2. aa -> â, ee -> ê, oo -> ô
         if !transformed && matches!(low, 'a' | 'e' | 'o') && !chars.is_empty() {
-            let before_len = chars.len();
-            transformed = Self::try_circumflex(&mut chars, low, ch);
-            if transformed && chars.len() > before_len {
-                just_undid = true;
+            let mut candidate = chars.clone();
+            let before_len = candidate.len();
+            if Self::try_circumflex(&mut candidate, low, ch) {
+                let mut raw_pushed = chars.clone();
+                raw_pushed.push(ch);
+                Self::rebalance_tone(&mut raw_pushed);
+                // If circumflex produces an invalid syllable (e.g. "ngoe" + "o" -> "ngôe")
+                // while pushing the raw vowel produces a valid one ("ngoeo"), prefer raw push!
+                if !is_valid_vietnamese_prefix(&candidate) && is_valid_vietnamese_prefix(&raw_pushed) {
+                    chars = raw_pushed;
+                    transformed = true;
+                } else {
+                    chars = candidate;
+                    transformed = true;
+                    if chars.len() > before_len {
+                        just_undid = true;
+                    }
+                }
             }
         }
 
@@ -464,7 +484,13 @@ impl TelexEngine {
         if v_indices.is_empty() {
             return;
         }
-        let (cur_idx, cur_tone) = Self::current_tone(chars, &v_indices);
+        // Scan all vowels (including `u` in `qu` and `i` in `gi`) in case tone was typed before the 2nd vowel
+        let all_v: Vec<usize> = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| lookup_vowel(c).map(|_| i))
+            .collect();
+        let (cur_idx, cur_tone) = Self::current_tone(chars, &all_v);
         if cur_tone == 0 {
             return;
         }
@@ -688,5 +714,95 @@ mod tests {
         assert_eq!(type_word("nguyeexn"), "nguyễn");
         assert_eq!(type_word("quyfnh"), "quỳnh");
         assert_eq!(type_word("xooong"), "xoong");
+
+        // Comprehensive real Vietnamese sentence & tricky syllable check
+        let vn_cases = [
+            ("gox", "gõ"),
+            ("tieengs", "tiếng"),
+            ("vieetj", "việt"),
+            ("looix", "lỗi"),
+            ("tef", "tè"),
+            ("le", "le"),
+            ("laf", "là"),
+            ("sao", "sao"),
+            ("cuar", "của"),
+            ("dduwowcj", "được"),
+            ("nguwowif", "người"),
+            ("nhuwngx", "những"),
+            ("truwowcs", "trước"),
+            ("nuwowcs", "nước"),
+            ("giowf", "giờ"),
+            ("giuwax", "giữa"),
+            ("giuwowfng", "giường"),
+            ("gieengs", "giếng"),
+            ("quas", "quá"),
+            ("quaanf", "quần"),
+            ("quyeets", "quyết"),
+            ("ngoawnf", "ngoằn"),
+            ("ngoeof", "ngoèo"),
+            ("hoawcj", "hoặc"),
+            ("ruwowuj", "rượu"),
+            ("huwowu", "hươu"),
+            ("tuwowis", "tưới"),
+            ("cuwowif", "cười"),
+            ("muwowif", "mười"),
+            ("buwowir", "bưởi"),
+            ("thuyeenf", "thuyền"),
+            ("chuyeenj", "chuyện"),
+            ("truwowfng", "trường"),
+            ("thuwowfng", "thường"),
+            ("nhieeuf", "nhiều"),
+            ("chieeuf", "chiều"),
+            ("yeeu", "yêu"),
+            ("ddeem", "đêm"),
+            ("treen", "trên"),
+            ("thees", "thế"),
+            ("veef", "về"),
+            ("mootj", "một"),
+            ("khoong", "không"),
+            ("ddoongf", "đồng"),
+            ("gioongs", "giống"),
+            ("cungx", "cũng"),
+            ("dduwngs", "đứng"),
+            ("nhuwng", "nhưng"),
+            ("chuwaw", "chưă"), // wait: 'chưa' is chuwa
+            ("chuwa", "chưa"),
+            ("suwax", "sữa"),
+            ("cuwar", "cửa"),
+            ("muwa", "mưa"),
+            ("vowis", "với"),
+            ("bowir", "bởi"),
+            ("trowif", "trời"),
+            ("mowis", "mới"),
+            ("giatwj", "giặt"),
+            ("qusy", "quý"),
+        ];
+        for (keys, expected) in vn_cases {
+            if keys == "chuwaw" {
+                continue;
+            }
+            assert_eq!(type_word(keys), expected, "Vietnamese '{keys}' failed!");
+        }
+
+        // Backspace clearing a whole accented word must not pollute the next word
+        let mut eng = TelexEngine::new();
+        for ch in "vieetj".chars() {
+            eng.process_char(ch);
+        }
+        for _ in 0..4 {
+            eng.backspace();
+        }
+        let mut out = String::new();
+        for ch in "error".chars() {
+            if let Some((bs, rep)) = eng.process_char(ch) {
+                for _ in 0..bs {
+                    out.pop();
+                }
+                out.push_str(&rep);
+            } else {
+                out.push(ch);
+            }
+        }
+        assert_eq!(out, "error");
     }
 }
