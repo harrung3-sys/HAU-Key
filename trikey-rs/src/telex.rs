@@ -589,6 +589,7 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
     // Validate vowel nucleus combinations
     let valid_nucleus = match bases.as_slice() {
         [_] => true,
+        [BaseVowel::U, BaseVowel::E] => tone_found == 0,
         [b1, b2] => is_valid_2_vowel(*b1, *b2),
         [b1, b2, b3] => is_valid_3_vowel(*b1, *b2, *b3),
         _ => false,
@@ -630,7 +631,7 @@ fn is_valid_2_vowel(b1: BaseVowel, b2: BaseVowel) -> bool {
             | (O, A) | (O, Abreve) | (O, E) | (O, I) | (O, O)
             | (Ocirc, I)
             | (Ohorn, I)
-            | (U, A) | (U, Abreve) | (U, Acirc) | (U, Ecirc) | (U, I) | (U, O) | (U, Ocirc) | (U, Y)
+            | (U, A) | (U, Abreve) | (U, Acirc) | (U, E) | (U, Ecirc) | (U, I) | (U, O) | (U, Ocirc) | (U, Y)
             | (Uhorn, A) | (Uhorn, I) | (Uhorn, O) | (Uhorn, Ohorn) | (Uhorn, U)
             | (Y, E) | (Y, Ecirc)
     )
@@ -642,8 +643,8 @@ fn is_valid_3_vowel(b1: BaseVowel, b2: BaseVowel, b3: BaseVowel) -> bool {
         (b1, b2, b3),
         (I, E, U) | (I, Ecirc, U)
             | (O, A, I) | (O, A, O) | (O, A, Y) | (O, E, O)
-            | (U, Acirc, Y) | (U, O, I) | (U, Ocirc, I)
-            | (Uhorn, O, I) | (Uhorn, Ohorn, I) | (Uhorn, Ohorn, U)
+            | (U, A, Y) | (U, Acirc, Y) | (U, O, I) | (U, Ocirc, I)
+            | (Uhorn, O, I) | (Uhorn, O, U) | (Uhorn, Ohorn, I) | (Uhorn, Ohorn, U)
             | (U, Y, A) | (U, Y, E) | (U, Y, Ecirc) | (U, Y, U)
             | (Y, E, U) | (Y, Ecirc, U)
     )
@@ -776,6 +777,11 @@ mod tests {
             ("mowis", "mới"),
             ("giatwj", "giặt"),
             ("qusy", "quý"),
+            ("hueef", "huề"),
+            ("thuees", "thuế"),
+            ("khuee", "khuê"),
+            ("ngueechj", "nguệch"),
+            ("khuayas", "khuấy"),
         ];
         for (keys, expected) in vn_cases {
             if keys == "chuwaw" {
