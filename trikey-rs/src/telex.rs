@@ -640,7 +640,7 @@ fn is_valid_2_vowel(b1: BaseVowel, b2: BaseVowel) -> bool {
         (b1, b2),
         (A, I) | (A, O) | (A, U) | (A, Y)
             | (Acirc, U) | (Acirc, Y)
-            | (E, O)
+            | (E, O) | (E, U)
             | (Ecirc, U)
             | (I, A) | (I, E) | (I, Ecirc) | (I, U)
             | (O, A) | (O, Abreve) | (O, E) | (O, I) | (O, O)
@@ -803,6 +803,17 @@ mod tests {
             ("muuw", "mưu"),
             ("suuw", "sưu"),
             ("tuuwj", "tựu"),
+            ("keue", "kêu"),
+            ("neuse", "nếu"),
+            ("ddeufe", "đều"),
+            ("meuse", "mếu"),
+            ("beens", "bến"),
+            ("quef", "què"),
+            ("thoois", "thối"),
+            ("thoios", "thối"),
+            ("toio", "tôi"),
+            ("loiox", "lỗi"),
+            ("duocwjd", "được"),
         ];
         for (keys, expected) in vn_cases {
             if keys == "chuwaw" {
