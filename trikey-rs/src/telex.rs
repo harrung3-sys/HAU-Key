@@ -369,6 +369,31 @@ impl TelexEngine {
             }
         }
 
+        // ua -> ưa (when NOT part of `qu`, e.g. suarw -> sửa, cuarw -> cửa, muaw -> mưa)
+        // Only `qu` + `ă` (quăn, quặn, quắt...) uses `uă` in Vietnamese.
+        if chars.len() >= 2 {
+            for i in 0..(chars.len() - 1) {
+                if i > 0 && chars[i - 1].to_ascii_lowercase() == 'q' {
+                    continue;
+                }
+                if let (Some((b1, _, _)), Some((b2, _, _))) =
+                    (lookup_vowel(chars[i]), lookup_vowel(chars[i + 1]))
+                {
+                    if b1 == BaseVowel::U && b2 == BaseVowel::A {
+                        chars[i] = set_base(chars[i], BaseVowel::Uhorn);
+                        Self::rebalance_tone(chars);
+                        return true;
+                    }
+                    if b1 == BaseVowel::Uhorn && b2 == BaseVowel::A {
+                        chars[i] = set_base(chars[i], BaseVowel::U);
+                        chars.push(raw_ch);
+                        Self::rebalance_tone(chars);
+                        return true;
+                    }
+                }
+            }
+        }
+
         // a/o/u -> ă/ơ/ư
         for i in (0..chars.len()).rev() {
             if let Some((base, _, _)) = lookup_vowel(chars[i]) {
@@ -839,6 +864,21 @@ mod tests {
             ("toio", "tôi"),
             ("loiox", "lỗi"),
             ("duocwjd", "được"),
+            ("suarw", "sửa"),
+            ("suawr", "sửa"),
+            ("suaxw", "sữa"),
+            ("cuarw", "cửa"),
+            ("muaw", "mưa"),
+            ("luarw", "lửa"),
+            ("duasw", "dứa"),
+            ("chuaxw", "chữa"),
+            ("vuafw", "vừa"),
+            ("nuaxw", "nữa"),
+            ("giuaxw", "giữa"),
+            ("quawn", "quăn"),
+            ("quawfn", "quằn"),
+            ("quawts", "quắt"),
+            ("suaww", "suaw"),
         ];
         for (keys, expected) in vn_cases {
             if keys == "chuwaw" {
