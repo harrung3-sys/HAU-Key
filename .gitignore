@@ -1,14 +1,10 @@
-# Python / virtualenv
-.venv/
-__pycache__/
-*.pyc
-
 # Rust build artifacts
 trikey-rs/target/
 
 # Compiled binaries & runtime user files
 TriKey.exe
 HAU Key.exe
+Harry Key.exe
 trikey_config.json
 trikey_user_dict.json
 
