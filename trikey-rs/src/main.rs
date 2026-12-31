@@ -35,7 +35,6 @@ use win32_ui::{
 struct EngineState {
     config: TriKeyConfig,
     telex: TelexEngine,
-    ctrl_shift_armed: bool,
     shift_down: bool,
     ctrl_down: bool,
     alt_down: bool,
@@ -86,16 +85,8 @@ fn set_mode(mode: Mode) {
             p.reset();
         }
     }
+    focus_detect::set_tc_mode_active(mode == Mode::TC);
     apply_mode_ui(mode, true);
-}
-
-fn cycle_mode() {
-    let next = STATE.with(|cell| {
-        cell.borrow().as_ref().map(|st| st.config.mode.next())
-    });
-    if let Some(m) = next {
-        set_mode(m);
-    }
 }
 
 fn emit_candidates() {
@@ -432,7 +423,6 @@ fn main() {
         *cell.borrow_mut() = Some(EngineState {
             config: config.clone(),
             telex: TelexEngine::new(),
-            ctrl_shift_armed: false,
             shift_down: false,
             ctrl_down: false,
             alt_down: false,
@@ -468,6 +458,7 @@ fn main() {
     std::thread::spawn(|| {
         let _ = PINYIN_ENG.get_or_init(|| Mutex::new(PinyinTCEngine::new()));
     });
+    focus_detect::set_tc_mode_active(initial_mode == Mode::TC);
     focus_detect::start_focus_watcher();
 
     unsafe {

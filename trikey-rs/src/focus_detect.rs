@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 static TEXT_INPUT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TC_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 
 static UIA_CARET_VALID: AtomicBool = AtomicBool::new(false);
@@ -45,8 +46,21 @@ pub fn get_uia_caret_pos() -> Option<(i32, i32)> {
     }
 }
 
+/// Enables/disables UI Automation polling. In EN/VI modes the watcher sleeps at 0.0% CPU.
+pub fn set_tc_mode_active(active: bool) {
+    TC_MODE_ACTIVE.store(active, Ordering::Relaxed);
+    if !active {
+        TEXT_INPUT_ACTIVE.store(false, Ordering::Relaxed);
+        UIA_CARET_VALID.store(false, Ordering::Relaxed);
+    }
+    trigger_focus_refresh();
+}
+
 /// Wakes the background watcher immediately (e.g. after a mouse click into/out of a chat box).
 pub fn trigger_focus_refresh() {
+    if !TC_MODE_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     if let Ok(mut pending) = WAKE_LOCK.try_lock() {
         *pending = true;
         WAKE_CV.notify_one();
@@ -116,6 +130,19 @@ pub fn start_focus_watcher() {
         }
 
         loop {
+            // Sleep completely (0.0% CPU, zero UIA polling) when NOT in Traditional Chinese mode!
+            if !TC_MODE_ACTIVE.load(Ordering::Relaxed) {
+                if let Ok(guard) = WAKE_LOCK.lock() {
+                    let mut guard = WAKE_CV
+                        .wait_while(guard, |p| !*p && !TC_MODE_ACTIVE.load(Ordering::Relaxed))
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard = false;
+                } else {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                continue;
+            }
+
             let fg = GetForegroundWindow();
             let (active, caret_pos) = if fg.is_null() || is_non_text_desktop_or_shell(fg) {
                 (false, None)
@@ -138,17 +165,17 @@ pub fn start_focus_watcher() {
             }
 
             if let Ok(guard) = WAKE_LOCK.lock() {
+                // Only light 500ms fallback check while in TC mode; clicks wake it immediately!
                 let (mut guard, _) = WAKE_CV
-                    .wait_timeout_while(guard, Duration::from_millis(120), |p| !*p)
+                    .wait_timeout_while(guard, Duration::from_millis(500), |p| !*p)
                     .unwrap_or_else(|e| e.into_inner());
                 if *guard {
                     *guard = false;
                     drop(guard);
-                    // Short delay so target app finishes processing the click & moving focus
                     std::thread::sleep(Duration::from_millis(25));
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(Duration::from_millis(500));
             }
         }
     });

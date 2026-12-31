@@ -22,14 +22,6 @@ impl Mode {
         }
     }
 
-    pub fn badge(self) -> &'static str {
-        match self {
-            Mode::EN => "EN",
-            Mode::VI => "VI",
-            Mode::TC => "繁",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Mode::EN => "English (EN)",
@@ -44,16 +36,6 @@ pub enum Hotkey {
     CtrlShift,
     AltZ,
     CtrlSpace,
-}
-
-impl Hotkey {
-    pub fn label(self) -> &'static str {
-        match self {
-            Hotkey::CtrlShift => "Ctrl + Shift",
-            Hotkey::AltZ => "Alt + Z",
-            Hotkey::CtrlSpace => "Ctrl + Space",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,7 +88,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 pub fn set_windows_autostart(enabled: bool) {
     let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
-    let value_name = to_wide_null("HAU Key");
+    let value_name = to_wide_null("Harry Key");
+    let legacy_name = to_wide_null("HAU Key");
     let mut hkey: HKEY = std::ptr::null_mut();
 
     unsafe {
@@ -114,6 +97,7 @@ pub fn set_windows_autostart(enabled: bool) {
             return;
         }
         if enabled {
+            let _ = RegDeleteValueW(hkey, legacy_name.as_ptr());
             if let Ok(exe) = std::env::current_exe() {
                 let cmd = format!("\"{}\"", exe.display());
                 let cmd_w = to_wide_null(&cmd);
@@ -129,6 +113,7 @@ pub fn set_windows_autostart(enabled: bool) {
             }
         } else {
             let _ = RegDeleteValueW(hkey, value_name.as_ptr());
+            let _ = RegDeleteValueW(hkey, legacy_name.as_ptr());
         }
         let _ = RegCloseKey(hkey);
     }

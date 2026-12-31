@@ -12,9 +12,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+    GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, VK_BACK, VK_CAPITAL,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -92,59 +91,8 @@ fn enable_win11_dark_frame(hwnd: HWND, rounded: bool) {
     }
 }
 
-pub fn is_key_down(vk: u16) -> bool {
-    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
-}
-
 pub fn is_caps_lock_on() -> bool {
     unsafe { (GetKeyState(VK_CAPITAL as i32) & 0x0001) != 0 }
-}
-
-pub fn modifiers_state() -> (bool, bool, bool) {
-    let shift = is_key_down(VK_SHIFT) || is_key_down(VK_LSHIFT) || is_key_down(VK_RSHIFT);
-    let ctrl = is_key_down(VK_CONTROL) || is_key_down(VK_LCONTROL) || is_key_down(VK_RCONTROL);
-    let alt = is_key_down(VK_MENU) || is_key_down(VK_LMENU) || is_key_down(VK_RMENU);
-    (shift, ctrl, alt)
-}
-
-pub fn send_backspaces(count: usize) {
-    if count == 0 {
-        return;
-    }
-    let mut inputs = Vec::with_capacity(count * 2);
-    for _ in 0..count {
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_BACK,
-                    wScan: 0x0E,
-                    dwFlags: 0,
-                    time: 0,
-                    dwExtraInfo: INJECTED_TAG,
-                },
-            },
-        });
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VK_BACK,
-                    wScan: 0x0E,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: INJECTED_TAG,
-                },
-            },
-        });
-    }
-    unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-    }
 }
 
 pub fn send_unicode_text(text: &str) {
@@ -754,21 +702,6 @@ fn trigger_mode_change(mode: Mode) {
     MODE_CB.with(|cell| {
         if let Some(cb) = cell.borrow_mut().as_mut() {
             cb(mode);
-        }
-    });
-}
-
-fn trigger_hotkey_change(hk: Hotkey) {
-    UI.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.config.hotkey = hk;
-            st.config.save();
-            unsafe { InvalidateRect(st.hwnd_settings, std::ptr::null(), 0) };
-        }
-    });
-    HOTKEY_CB.with(|cell| {
-        if let Some(cb) = cell.borrow_mut().as_mut() {
-            cb(hk);
         }
     });
 }
