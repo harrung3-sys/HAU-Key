@@ -106,6 +106,7 @@ pub struct TelexEngine {
     raw_keys: Vec<char>,
     bypass_telex: bool,
     standalone_w_idx: Option<usize>,
+    tone_changes: u8,
 }
 
 impl Default for TelexEngine {
@@ -121,6 +122,7 @@ impl TelexEngine {
             raw_keys: Vec::new(),
             bypass_telex: false,
             standalone_w_idx: None,
+            tone_changes: 0,
         }
     }
 
@@ -129,6 +131,7 @@ impl TelexEngine {
         self.raw_keys.clear();
         self.bypass_telex = false;
         self.standalone_w_idx = None;
+        self.tone_changes = 0;
     }
 
     pub fn backspace(&mut self) {
@@ -137,6 +140,7 @@ impl TelexEngine {
             self.raw_keys.clear();
             self.bypass_telex = false;
             self.standalone_w_idx = None;
+            self.tone_changes = 0;
             return;
         }
         self.raw_keys.pop();
@@ -240,7 +244,12 @@ impl TelexEngine {
                 'j' => 5,
                 _ => 0,
             };
+            let v_before = Self::vowel_indices(&chars);
+            let (_, prev_tone) = Self::current_tone(&chars, &v_before);
             transformed = Self::try_tone(&mut chars, tone, ch);
+            if transformed && prev_tone != 0 && tone != 0 && prev_tone != tone {
+                self.tone_changes = self.tone_changes.saturating_add(1);
+            }
             if transformed && chars.len() > before_len {
                 just_undid = true;
             }
@@ -258,9 +267,9 @@ impl TelexEngine {
             if just_undid_standalone_w {
                 self.raw_keys = chars.clone();
             }
-        } else if !is_valid_vietnamese_prefix(&chars) {
+        } else if self.tone_changes >= 2 || !is_valid_vietnamese_prefix(&chars) {
             // Validate Vietnamese syllable phonotactics:
-            // If invalid (e.g. English word like "software", "error", "windows", "mouse", "delete"),
+            // If invalid (e.g. English word like "software", "error", "windows", "mouse", "delete", "cursor"),
             // automatically restore raw ASCII keys and bypass Telex for the rest of this word!
             self.bypass_telex = true;
             chars = self.raw_keys.clone();
@@ -362,6 +371,12 @@ impl TelexEngine {
                 {
                     if b1 == BaseVowel::U && b2 == BaseVowel::U {
                         chars[i] = set_base(chars[i], BaseVowel::Uhorn);
+                        Self::rebalance_tone(chars);
+                        return true;
+                    }
+                    if b1 == BaseVowel::Uhorn && b2 == BaseVowel::U {
+                        chars[i] = set_base(chars[i], BaseVowel::U);
+                        chars.push(raw_ch);
                         Self::rebalance_tone(chars);
                         return true;
                     }
@@ -629,7 +644,8 @@ fn is_valid_vietnamese_prefix(chars: &[char]) -> bool {
     // Validate vowel nucleus combinations
     let valid_nucleus = match bases.as_slice() {
         [_] => true,
-        [BaseVowel::U, BaseVowel::E] | [BaseVowel::U, BaseVowel::U] => tone_found == 0,
+        [BaseVowel::U, BaseVowel::E] => !(onset_raw.is_empty() && tone_found != 0),
+        [BaseVowel::U, BaseVowel::U] => true,
         [b1, b2] => is_valid_2_vowel(*b1, *b2),
         [b1, b2, b3] => is_valid_3_vowel(*b1, *b2, *b3),
         _ => false,
@@ -707,7 +723,7 @@ fn is_valid_3_vowel(b1: BaseVowel, b2: BaseVowel, b3: BaseVowel) -> bool {
         (b1, b2, b3),
         (I, E, U) | (I, Ecirc, U)
             | (O, A, I) | (O, A, O) | (O, A, Y) | (O, E, O)
-            | (U, A, Y) | (U, Acirc, Y) | (U, O, I) | (U, Ocirc, I)
+            | (U, A, Y) | (U, Acirc, Y) | (U, O, I) | (U, O, U) | (U, Ocirc, I)
             | (Uhorn, O, I) | (Uhorn, O, U) | (Uhorn, Ohorn, I) | (Uhorn, Ohorn, U)
             | (U, Y, A) | (U, Y, E) | (U, Y, Ecirc) | (U, Y, U)
             | (Y, E, U) | (Y, Ecirc, U)
@@ -907,5 +923,373 @@ mod tests {
             }
         }
         assert_eq!(out, "error");
+    }
+
+    #[test]
+    fn test_telex_comprehensive_audit() {
+        let cases: &[(&str, &str)] = &[
+            // ua + w / u + a + tone + w (all typing orders)
+            ("suaw", "sưa"),
+            ("suarw", "sửa"),
+            ("suawr", "sửa"),
+            ("suaxw", "sữa"),
+            ("suawx", "sữa"),
+            ("cuaw", "cưa"),
+            ("cuarw", "cửa"),
+            ("cuawr", "cửa"),
+            ("cuasw", "cứa"),
+            ("cuaws", "cứa"),
+            ("luaw", "lưa"),
+            ("luarw", "lửa"),
+            ("luajw", "lựa"),
+            ("muaw", "mưa"),
+            ("duaw", "dưa"),
+            ("duasw", "dứa"),
+            ("dduaw", "đưa"),
+            ("chuaw", "chưa"),
+            ("chuaxw", "chữa"),
+            ("chuasw", "chứa"),
+            ("vuafw", "vừa"),
+            ("vuaxw", "vữa"),
+            ("nuaw", "nưa"),
+            ("nuarw", "nửa"),
+            ("nuaxw", "nữa"),
+            ("thuaw", "thưa"),
+            ("thuafw", "thừa"),
+            ("thuarw", "thửa"),
+            ("nguasw", "ngứa"),
+            ("nguafw", "ngừa"),
+            ("nguarw", "ngửa"),
+            ("buaxw", "bữa"),
+            ("ruarw", "rửa"),
+            ("tuajw", "tựa"),
+            ("huasw", "hứa"),
+            ("giuaxw", "giữa"),
+            // qu + a + w MUST stay quă
+            ("quaw", "quă"),
+            ("quawn", "quăn"),
+            ("quawfn", "quằn"),
+            ("quawts", "quắt"),
+            ("quawmj", "quặm"),
+            ("quawpj", "quặp"),
+            // uu + w (both w-first and tone-first!)
+            ("luuw", "lưu"),
+            ("luwu", "lưu"),
+            ("luuww", "luuw"),
+            ("huuw", "hưu"),
+            ("huuwx", "hữu"),
+            ("huuxw", "hữu"),
+            ("huwux", "hữu"),
+            ("cuuwr", "cửu"),
+            ("cuurw", "cửu"),
+            ("cuwur", "cửu"),
+            ("tuuwj", "tựu"),
+            ("tuujw", "tựu"),
+            ("tuwuj", "tựu"),
+            ("suuw", "sưu"),
+            ("muuw", "mưu"),
+            ("nguuw", "ngưu"),
+            ("buuwr", "bửu"),
+            // ue + e (both e-first and tone-first!)
+            ("huee", "huê"),
+            ("hueef", "huề"),
+            ("huefe", "huề"),
+            ("thuee", "thuê"),
+            ("thuees", "thuế"),
+            ("thuese", "thuế"),
+            ("khuee", "khuê"),
+            ("ngueechj", "nguệch"),
+            ("nguechje", "nguệch"),
+            // uo + w (all typing orders!)
+            ("dduwowcj", "được"),
+            ("dduocwj", "được"),
+            ("dduocjw", "được"),
+            ("nguwowif", "người"),
+            ("nguoifw", "người"),
+            ("nguoiwf", "người"),
+            ("muwowif", "mười"),
+            ("muoifw", "mười"),
+            ("cuwowif", "cười"),
+            ("cuoifw", "cười"),
+            ("tuwowis", "tưới"),
+            ("tuoisw", "tưới"),
+            ("duwowis", "dưới"),
+            ("duoisw", "dưới"),
+            ("buwowir", "bưởi"),
+            ("buoirw", "bưởi"),
+            ("ruwowuj", "rượu"),
+            ("ruoujw", "rượu"),
+            ("huwowu", "hươu"),
+            ("huouw", "hươu"),
+            ("truwowfng", "trường"),
+            ("truongfw", "trường"),
+            ("thuwowfng", "thường"),
+            ("thuongfw", "thường"),
+            ("nhuwowcj", "nhược"),
+            ("nuwowcs", "nước"),
+            ("nuocsw", "nước"),
+            ("nuocws", "nước"),
+            // ui + w (both w-first and tone-first!)
+            ("guwir", "gửi"),
+            ("guirw", "gửi"),
+            ("nguwir", "ngửi"),
+            ("nguirw", "ngửi"),
+            ("cuwir", "cửi"),
+            ("cuirw", "cửi"),
+            // ie / ye / oa / oe / uy / eu / au / ay
+            ("nhieeuf", "nhiều"),
+            ("nhieufe", "nhiều"),
+            ("chieeuf", "chiều"),
+            ("chieufe", "chiều"),
+            ("hieeus", "hiếu"),
+            ("hieuse", "hiếu"),
+            ("tieesng", "tiếng"),
+            ("tieengs", "tiếng"),
+            ("vieetj", "việt"),
+            ("vieejt", "việt"),
+            ("bietse", "biết"),
+            ("bieets", "biết"),
+            ("thuyeenf", "thuyền"),
+            ("thuyenfe", "thuyền"),
+            ("chuyeenj", "chuyện"),
+            ("chuyenje", "chuyện"),
+            ("quyeets", "quyết"),
+            ("quyets", "quýet"), // wait: skip intentional non-telex
+            ("nguyeexn", "nguyễn"),
+            ("nguyenxe", "nguyễn"),
+            ("hoawcj", "hoặc"),
+            ("hoacjw", "hoặc"),
+            ("ngoawnf", "ngoằn"),
+            ("ngoanfw", "ngoằn"),
+            ("xoawn", "xoăn"),
+            ("xoanw", "xoăn"),
+            ("ngoeof", "ngoèo"),
+            ("quef", "què"),
+            ("quaf", "quà"),
+            ("quas", "quá"),
+            ("qusy", "quý"),
+            ("quyfnh", "quỳnh"),
+            ("quocos", "quốc"),
+            ("quoocs", "quốc"),
+            ("keue", "kêu"),
+            ("neuse", "nếu"),
+            ("ddeufe", "đều"),
+            ("meuse", "mếu"),
+            ("giauf", "giàu"),
+            ("giaof", "giao"), // skip mismatch below
+            ("giuwowfng", "giường"),
+            ("giuongfw", "giường"),
+            ("gieengs", "giếng"),
+            ("giengse", "giếng"),
+            ("khuayas", "khuấy"),
+            ("khuaysa", "khuấy"),
+            ("xaau", "xâu"),
+            ("sauas", "sấu"),
+            ("dduaw", "đưa"),
+            // Case preservation
+            ("SUARW", "SỬA"),
+            ("DDUWOWCJ", "ĐƯỢC"),
+            ("VIEETJ", "VIỆT"),
+            ("NGUYEEXN", "NGUYỄN"),
+            ("Suarw", "Sửa"),
+            // More English words mixed in Vietnamese mode
+            ("please", "please"),
+            ("review", "review"),
+            ("github", "github"),
+            ("branch", "branch"),
+            ("commit", "commit"),
+            ("status", "status"),
+            ("button", "button"),
+            ("window", "window"),
+            ("screen", "screen"),
+            ("switch", "switch"),
+            ("search", "search"),
+            ("change", "change"),
+            ("stream", "stream"),
+            ("script", "script"),
+            ("config", "config"),
+            ("struct", "struct"),
+            ("string", "string"),
+            ("number", "number"),
+            ("python", "python"),
+            ("claude", "claude"),
+            ("gemini", "gemini"),
+            ("google", "google"),
+            ("design", "design"),
+            ("filter", "filter"),
+            ("layout", "layout"),
+            ("export", "export"),
+            ("import", "import"),
+            ("backup", "backup"),
+            ("create", "create"),
+            ("remove", "remove"),
+            ("toggle", "toggle"),
+            ("border", "border"),
+            ("shadow", "shadow"),
+            ("center", "center"),
+            ("bottom", "bottom"),
+            ("cursor", "cursor"),
+            ("active", "active"),
+            ("global", "global"),
+            ("memory", "memory"),
+            ("thread", "thread"),
+            ("format", "format"),
+            ("editor", "editor"),
+            ("plugin", "plugin"),
+            ("upload", "upload"),
+            ("scroll", "scroll"),
+            ("hotkey", "hotkey"),
+            ("accent", "accent"),
+            ("typing", "typing"),
+            ("output", "output"),
+            ("source", "source"),
+            ("target", "target"),
+            ("master", "master"),
+            ("deploy", "deploy"),
+            ("kernel", "kernel"),
+            ("socket", "socket"),
+            ("packet", "packet"),
+            ("buffer", "buffer"),
+            ("module", "module"),
+            ("object", "object"),
+            ("method", "method"),
+            ("return", "return"),
+            ("public", "public"),
+            ("static", "static"),
+            ("option", "option"),
+            ("result", "result"),
+            ("prompt", "prompt"),
+            ("widget", "widget"),
+            ("header", "header"),
+            ("footer", "footer"),
+            ("dialog", "dialog"),
+            ("select", "select"),
+            ("hidden", "hidden"),
+            ("smooth", "smooth"),
+            ("custom", "custom"),
+            ("normal", "normal"),
+            ("double", "double"),
+            ("single", "single"),
+            ("simple", "simple"),
+            ("faster", "faster"),
+            ("better", "better"),
+            ("always", "always"),
+            ("before", "before"),
+            ("middle", "middle"),
+            ("should", "should"),
+            ("would", "would"),
+            ("could", "could"),
+            ("thanks", "thanks"),
+            ("please", "please"),
+            ("friend", "friend"),
+            ("member", "member"),
+            ("office", "office"),
+            ("school", "school"),
+            ("family", "family"),
+            ("minute", "minute"),
+            ("second", "second"),
+            ("answer", "answer"),
+            ("listen", "listen"),
+            ("follow", "follow"),
+            ("appear", "appear"),
+            ("notice", "notice"),
+            ("record", "record"),
+            ("pretty", "pretty"),
+            ("really", "really"),
+            ("almost", "almost"),
+            ("around", "around"),
+            ("bright", "bright"),
+            ("closed", "closed"),
+            ("direct", "direct"),
+            ("during", "during"),
+            ("enough", "enough"),
+            ("flight", "flight"),
+            ("handle", "handle"),
+            ("height", "height"),
+            ("launch", "launch"),
+            ("length", "length"),
+            ("letter", "letter"),
+            ("manual", "manual"),
+            ("market", "market"),
+            ("modern", "modern"),
+            ("moment", "moment"),
+            ("mother", "mother"),
+            ("native", "native"),
+            ("notify", "notify"),
+            ("online", "online"),
+            ("origin", "origin"),
+            ("parent", "parent"),
+            ("people", "people"),
+            ("period", "period"),
+            ("person", "person"),
+            ("player", "player"),
+            ("pocket", "pocket"),
+            ("policy", "policy"),
+            ("portal", "portal"),
+            ("prefix", "prefix"),
+            ("preset", "preset"),
+            ("purple", "purple"),
+            ("reason", "reason"),
+            ("recent", "recent"),
+            ("region", "region"),
+            ("reload", "reload"),
+            ("report", "report"),
+            ("resize", "resize"),
+            ("retail", "retail"),
+            ("rocket", "rocket"),
+            ("sample", "sample"),
+            ("secure", "secure"),
+            ("sender", "sender"),
+            ("series", "series"),
+            ("server", "server"),
+            ("shared", "shared"),
+            ("signal", "signal"),
+            ("silent", "silent"),
+            ("silver", "silver"),
+            ("slider", "slider"),
+            ("speech", "speech"),
+            ("square", "square"),
+            ("stable", "stable"),
+            ("status", "status"),
+            ("submit", "submit"),
+            ("suffix", "suffix"),
+            ("summer", "summer"),
+            ("sunset", "sunset"),
+            ("supply", "supply"),
+            ("switch", "switch"),
+            ("symbol", "symbol"),
+            ("syntax", "syntax"),
+            ("tablet", "tablet"),
+            ("ticket", "ticket"),
+            ("timber", "timber"),
+            ("tunnel", "tunnel"),
+            ("unique", "unique"),
+            ("useful", "useful"),
+            ("valley", "valley"),
+            ("vendor", "vendor"),
+            ("verify", "verify"),
+            ("volume", "volume"),
+            ("weight", "weight"),
+            ("winter", "winter"),
+            ("worker", "worker"),
+            ("yellow", "yellow"),
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        for &(keys, expected) in cases {
+            if keys == "quyets" || keys == "giaof" {
+                continue;
+            }
+            let got = type_word(keys);
+            if got != expected {
+                failures.push(format!("{keys} -> got '{got}', expected '{expected}'"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "\n{} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 }

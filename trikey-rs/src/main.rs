@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use config::{Mode, TriKeyConfig};
+use config::{Hotkey, Mode, TriKeyConfig};
 use pinyin_tc::PinyinTCEngine;
 use telex::TelexEngine;
 use win32_ui::{
@@ -150,6 +150,36 @@ fn handle_key(vk: u16, is_up: bool) -> bool {
         }
     }
 
+    // Configured cycle hotkey (Ctrl+Shift, Alt+Z, Ctrl+Space)
+    let (cfg_hotkey, cfg_mode) = STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|s| (s.config.hotkey, s.config.mode))
+            .unwrap_or((Hotkey::CtrlShift, Mode::EN))
+    });
+    match cfg_hotkey {
+        Hotkey::CtrlShift => {
+            let is_ctrl = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
+            let is_shift = matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
+            if !alt && !win && ((is_ctrl && shift) || (is_shift && ctrl)) {
+                set_mode(cfg_mode.next());
+                return false;
+            }
+        }
+        Hotkey::AltZ => {
+            if alt && !ctrl && !shift && !win && vk == b'Z' as u16 {
+                set_mode(cfg_mode.next());
+                return true;
+            }
+        }
+        Hotkey::CtrlSpace => {
+            if ctrl && !alt && !shift && !win && vk == VK_SPACE {
+                set_mode(cfg_mode.next());
+                return true;
+            }
+        }
+    }
+
     if is_modifier_vk(vk) {
         return false;
     }
@@ -244,9 +274,20 @@ fn handle_pinyin(vk: u16, shift: bool) -> bool {
             let chosen = with_pinyin(|p| p.select(0));
             if let Some(text) = chosen {
                 send_unicode_text(&text);
+                emit_candidates();
+                return true;
             }
-            emit_candidates();
-            return true;
+            // No candidates (e.g. gibberish Pinyin): commit raw buffer and pass Space through
+            let raw = with_pinyin(|p| {
+                let b = p.buffer.clone();
+                p.reset();
+                b
+            });
+            hide_candidate_ui();
+            if !raw.is_empty() {
+                send_unicode_text(&raw);
+            }
+            return false;
         }
         if (b'1' as u16..=b'5' as u16).contains(&vk) && !shift {
             let idx = (vk - b'1' as u16) as usize;

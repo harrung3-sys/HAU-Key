@@ -99,7 +99,7 @@ pub fn set_windows_autostart(enabled: bool) {
         if enabled {
             let _ = RegDeleteValueW(hkey, legacy_name.as_ptr());
             if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\"", exe.display());
+                let cmd = format!("\"{}\" --minimized", exe.display());
                 let cmd_w = to_wide_null(&cmd);
                 let byte_len = (cmd_w.len() * 2) as u32;
                 let _ = RegSetValueExW(
